@@ -10,6 +10,14 @@ Spec Sec. 8 checklist -> test:
   continuous log_probs summed over action dims              test_gaussian_log_prob_summed_over_action_dims
   vmapped seeds produce different results                   test_vmapped_seeds_differ
   CartPole reaches ~500 within 5e5 steps                    test_cartpole_learns (slow)
+
+GRPO extension (GRPO_TASK.md "Tests"):
+  baseline gae + fixed rollout bit-identical to pre-GRPO code test_gae_default_rollout_is_bit_identical_to_pre_grpo_code
+  grpo_episode: group mean 0 / std 1, constant per episode  test_grpo_episode_advantages_group_normalized_and_constant_within_episode
+  grpo_rtg: hand-computed 2 groups x 3, one ends early      test_grpo_rtg_hand_computed
+  masked steps get zero gradient                            test_masked_samples_get_zero_gradient
+  same initial state within a group, different across       test_group_members_share_initial_state
+  env_steps counts only valid steps                         test_episodic_env_steps_count_only_valid_steps
 """
 
 import dataclasses
@@ -687,3 +695,238 @@ def test_cartpole_learns():
         f"CartPole did not reach ~500: final return per seed = {np.round(final, 1)}\n"
         f"Diagnostics (mean over seeds):\n{ppo_jax.diagnostics_table(metrics)}"
     )
+
+
+# ---------------------------------------------------------------------------
+# GRPO extension: episodic group rollouts + group-relative advantages
+# ---------------------------------------------------------------------------
+def _grpo_config(env_name="CartPole-v1", mode="grpo_episode", **overrides):
+    return ppo_jax.make_config(env_name, rollout_mode="episodic", advantage_mode=mode,
+                               use_critic=(mode == "gae"), **{"num_envs": 8, **overrides})
+
+
+def test_grpo_config_validation():
+    c = _grpo_config("CartPole-v1", num_envs=16)
+    assert c.num_steps == 500 and c.num_groups == 2 and c.group_size == 8
+    assert _grpo_config("Pendulum-v1").num_steps == 200
+    with pytest.raises(AssertionError):  # GRPO needs complete episodes
+        ppo_jax.make_config("CartPole-v1", advantage_mode="grpo_rtg", use_critic=False)
+    with pytest.raises(AssertionError):  # GRPO is critic-free
+        ppo_jax.make_config("CartPole-v1", rollout_mode="episodic", advantage_mode="grpo_rtg")
+    with pytest.raises(AssertionError):  # num_envs must be num_groups x group_size
+        _grpo_config(num_envs=12)
+
+
+def test_gae_default_rollout_is_bit_identical_to_pre_grpo_code():
+    """Regression: advantage_mode="gae" with the fixed rollout reproduces, bit for bit, the
+    metrics and final params saved from the code BEFORE the GRPO extension was added
+    (tests/data/gae_regression.npz: 3 updates, 2 vmapped seeds, both envs)."""
+    import os
+    ref = np.load(os.path.join(os.path.dirname(__file__), "data", "gae_regression.npz"))
+    for env, extra in [("CartPole-v1", {}), ("Pendulum-v1", dict(num_envs=4, num_minibatches=4))]:
+        c = ppo_jax.make_config(env, total_timesteps=4 * 128 * 3, **extra)
+        assert c.advantage_mode == "gae" and c.rollout_mode == "fixed"
+        rs, m = jax.jit(jax.vmap(ppo_jax.make_train(c)))(jax.random.split(jax.random.PRNGKey(0), 2))
+        for k, v in m.items():
+            np.testing.assert_array_equal(np.asarray(v), ref[f"{env}/{k}"], err_msg=f"{env}/{k}")
+        for i, leaf in enumerate(jax.tree.leaves(rs.train_state.params)):
+            np.testing.assert_array_equal(np.asarray(leaf), ref[f"{env}/param{i}"], err_msg=f"{env}/param{i}")
+
+
+@pytest.mark.parametrize("env_name", ["CartPole-v1", "Pendulum-v1"])
+def test_group_members_share_initial_state(env_name):
+    """Envs of one group reset from the same key -> identical initial state; different
+    groups -> different states. Also after reset_keep_stats (the per-update reset)."""
+    c = _grpo_config(env_name, num_envs=24)  # 3 groups of 8
+    env = ppo_jax.make_env(c)
+    obs, state = env.reset(jax.random.PRNGKey(0))
+    obs2, _ = env.reset_keep_stats(jax.random.PRNGKey(1), state)
+    for o in (obs, obs2):
+        groups = np.asarray(o).reshape(3, 8, -1)
+        for g in range(3):
+            np.testing.assert_array_equal(groups[g], np.broadcast_to(groups[g, :1], groups[g].shape))
+        assert not np.allclose(groups[0, 0], groups[1, 0]) and not np.allclose(groups[1, 0], groups[2, 0])
+    assert not np.allclose(obs, obs2)
+
+
+def test_episodic_wrapper_valid_mask_and_freeze():
+    """valid = 1 up to and including the done step, 0 after; exactly one done per env; the
+    env is frozen after done (obs repeated, reward 0)."""
+    env = ppo_jax.make_env(_grpo_config("CartPole-v1"))
+    obs, r, done, info = _random_rollout(env, 500)
+    valid = np.asarray(info["valid"])
+    done = np.asarray(done)
+    assert np.all(done.sum(0) == 1)
+    end = done.argmax(0)
+    for n in range(8):
+        np.testing.assert_array_equal(valid[:, n], np.arange(500) <= end[n])
+        assert np.all(np.asarray(r)[end[n] + 1:, n] == 0)
+        np.testing.assert_array_equal(np.asarray(obs)[end[n]:, n], np.broadcast_to(obs[end[n], n], obs[end[n]:, n].shape))
+    # Episode length logged by LogWrapper == number of valid steps.
+    np.testing.assert_array_equal(np.asarray(info["returned_episode_lengths"])[-1], valid.sum(0))
+
+
+def test_masked_running_mean_std_ignores_padding():
+    x = jax.random.normal(jax.random.PRNGKey(0), (10, 3))
+    mask = jnp.array([1, 1, 0, 1, 0, 1, 1, 1, 0, 1], bool)
+    junk = jnp.where(mask[:, None], x, 1e6)
+    rms = ppo_jax.RunningMeanStd.create((3,)).update(junk, mask)
+    ref = ppo_jax.RunningMeanStd.create((3,)).update(x[np.asarray(mask)])
+    np.testing.assert_allclose(rms.mean, ref.mean, rtol=1e-5, atol=1e-6)
+    np.testing.assert_allclose(rms.var, ref.var, rtol=1e-5)
+    np.testing.assert_allclose(rms.count, ref.count, rtol=1e-6)
+
+
+def test_grpo_episode_advantages_group_normalized_and_constant_within_episode():
+    """3 groups x 4 members, random rewards and random episode lengths."""
+    T, G, groups = 20, 4, 3
+    N = G * groups
+    k1, k2 = jax.random.split(jax.random.PRNGKey(0))
+    reward = jax.random.normal(k1, (T, N))
+    lengths = jax.random.randint(k2, (N,), 1, T + 1)
+    valid = jnp.arange(T)[:, None] < lengths[None, :]
+    adv = np.asarray(ppo_jax.grpo_episode_advantages(reward, valid, G))
+    v = np.asarray(valid)
+
+    per_episode = adv[0]  # every episode has >= 1 valid step
+    for n in range(N):  # constant over the valid steps, 0 on padding
+        np.testing.assert_allclose(adv[v[:, n], n], per_episode[n], rtol=1e-6)
+        assert np.all(adv[~v[:, n], n] == 0)
+    g = per_episode.reshape(groups, G)
+    np.testing.assert_allclose(g.mean(1), 0.0, atol=1e-5)
+    np.testing.assert_allclose(g.std(1), 1.0, rtol=1e-4)
+    # And it is (R - mean) / std of the undiscounted masked episode return.
+    R = (np.asarray(reward) * v).sum(0).reshape(groups, G)
+    np.testing.assert_allclose(g, (R - R.mean(1, keepdims=True)) / R.std(1, keepdims=True), rtol=1e-4, atol=1e-5)
+
+
+def test_grpo_rtg_hand_computed():
+    """2 groups x 3 members, T = 3, gamma = 0.5. Columns: group 0 = [a, b, c], group 1 = [d, e, f].
+    c ends at t = 0 (its later rewards are padding junk = 9 and must be ignored); all
+    others end at t = 2.
+
+    Reward-to-go G_t = r_t + 0.5 G_{t+1}:
+      a: r = [1, 2, 3] -> G = [2.75, 3.5, 3]     b: r = [0, 0, 4] -> G = [1, 2, 4]
+      c: r = [2]       -> G = [2]                d, e: r = [1, 1, 1] -> G = [1.75, 1.5, 1]
+      f: r = [0, 0, 0] -> G = [0, 0, 0]
+    Group 0, t = 0 (a, b, c alive): mean 23/12, std sqrt(0.513889) = 0.716860
+      -> A = [0.833333, -0.916667, 0.083333] / 0.716860 = [1.162476, -1.278724, 0.116248]
+    Group 0, t = 1, 2 (only a, b alive; c excluded): two members -> A = +-1
+      t = 1: [3.5, 2] -> [1, -1];  t = 2: [3, 4] -> [-1, 1];  c -> 0 (masked)
+    Group 1, every t: [x, x, 0] -> [1/sqrt(2), 1/sqrt(2), -sqrt(2)]"""
+    reward = np.array([[1, 0, 2, 1, 1, 0],
+                       [2, 0, 9, 1, 1, 0],
+                       [3, 4, 9, 1, 1, 0]], np.float32)
+    done = np.zeros((3, 6), bool)
+    done[2] = True
+    done[:, 2] = [True, False, False]
+    valid = np.ones((3, 6), bool)
+    valid[1:, 2] = False
+
+    rtg = np.asarray(ppo_jax.reward_to_go(jnp.asarray(reward), jnp.asarray(done), 0.5))
+    np.testing.assert_allclose(rtg[:, 0], [2.75, 3.5, 3])
+    np.testing.assert_allclose(rtg[:, 1], [1, 2, 4])
+    assert rtg[0, 2] == 2.0
+    np.testing.assert_allclose(rtg[:, 3], [1.75, 1.5, 1])
+    np.testing.assert_allclose(rtg[:, 5], [0, 0, 0])
+
+    adv = np.asarray(ppo_jax.grpo_rtg_advantages(jnp.asarray(reward), jnp.asarray(done), jnp.asarray(valid), 3, 0.5))
+    s2 = np.sqrt(2.0)
+    expected = np.array([
+        [1.162476, -1.278724, 0.116248, 1 / s2, 1 / s2, -s2],
+        [1.0, -1.0, 0.0, 1 / s2, 1 / s2, -s2],
+        [-1.0, 1.0, 0.0, 1 / s2, 1 / s2, -s2],
+    ])
+    np.testing.assert_allclose(adv, expected, rtol=1e-5, atol=1e-6)
+    assert np.all(adv[~valid] == 0)  # the mask zeroes padded steps
+
+
+def test_grpo_rtg_single_alive_member_gets_zero_advantage():
+    reward = jnp.ones((4, 2))
+    done = jnp.array([[1, 0], [0, 0], [0, 0], [0, 1]], bool)
+    valid = jnp.array([[1, 1], [0, 1], [0, 1], [0, 1]], bool)
+    adv = ppo_jax.grpo_rtg_advantages(reward, done, valid, 2, 0.9)
+    np.testing.assert_array_equal(adv[1:], 0.0)  # only one member alive: no comparison
+
+
+def _masked_batch(env_name, mode):
+    config = _grpo_config(env_name, mode)
+    net = ppo_jax.make_network(config, 2 if env_name == "CartPole-v1" else 1)
+    obs_dim = 4 if env_name == "CartPole-v1" else 3
+    k = jax.random.split(jax.random.PRNGKey(0), 6)
+    B = 32
+    obs = jax.random.normal(k[0], (B, obs_dim))
+    params = net.init(k[1], obs)
+    pi, value = net.apply(params, obs)
+    action = pi.sample(k[2])
+    batch = ppo_jax.Batch(
+        obs=obs, action=action, log_prob=pi.log_prob(action) + 0.1 * jax.random.normal(k[3], (B,)),
+        value=value, advantages=jax.random.normal(k[4], (B,)), targets=jax.random.normal(k[5], (B,)),
+        mask=jnp.arange(B) < 20,
+    )
+    return config, net, params, batch
+
+
+@pytest.mark.parametrize("env_name,mode", [("CartPole-v1", "grpo_episode"), ("Pendulum-v1", "grpo_rtg"),
+                                           ("CartPole-v1", "gae")])
+def test_masked_samples_get_zero_gradient(env_name, mode):
+    """Changing everything about a masked (padded) sample leaves the loss and its gradient
+    unchanged -- including the minibatch advantage statistics."""
+    config, net, params, batch = _masked_batch(env_name, mode)
+    grad_fn = jax.grad(lambda p, b: ppo_jax.ppo_loss(p, net.apply, b, config)[0])
+    g0 = grad_fn(params, batch)
+
+    i = 25  # a masked sample
+    junk = batch._replace(
+        obs=batch.obs.at[i].set(37.0),
+        action=batch.action.at[i].set(batch.action[i] + 1),
+        log_prob=batch.log_prob.at[i].set(-50.0),
+        value=batch.value.at[i].set(1e3),
+        advantages=batch.advantages.at[i].set(1e4),
+        targets=batch.targets.at[i].set(-1e4),
+    )
+    g1 = grad_fn(params, junk)
+    for a, b in zip(jax.tree.leaves(g0), jax.tree.leaves(g1)):
+        np.testing.assert_array_equal(a, b)
+    # Sanity: changing a REAL sample does change the gradient.
+    g2 = grad_fn(params, batch._replace(advantages=batch.advantages.at[3].set(5.0)))
+    assert any(not np.array_equal(a, b) for a, b in zip(jax.tree.leaves(g0), jax.tree.leaves(g2)))
+
+
+def test_critic_free_network_and_loss():
+    config, net, params, batch = _masked_batch("CartPole-v1", "grpo_episode")
+    assert not any("critic" in k for k in params["params"])
+    _, aux = ppo_jax.ppo_loss(params, net.apply, batch, config)
+    assert np.isnan(aux["v_loss"]) and np.isfinite(aux["pg_loss"])
+
+
+@pytest.mark.parametrize("mode", ["gae", "grpo_episode", "grpo_rtg"])
+def test_episodic_env_steps_count_only_valid_steps(mode):
+    """env_steps increments by the number of REAL steps (sum of episode lengths), not by
+    the padded T x N, and training stops once the real-step budget is spent."""
+    c = _grpo_config("CartPole-v1", mode, total_timesteps=3000)
+    _, m = jax.jit(ppo_jax.make_train(c))(jax.random.PRNGKey(0))
+    m = {k: np.asarray(v) for k, v in m.items()}
+    ran = ~np.isnan(m["env_steps"])
+    n = ran.sum()
+    assert n > 0 and np.all(ran[:n]) and not ran[n:].any()
+    steps = m["env_steps"][:n]
+    real = m["real_steps_per_update"][:n]
+    np.testing.assert_array_equal(np.diff(steps, prepend=0), real)
+    np.testing.assert_allclose(real, m["episodic_length"][:n] * c.num_envs, rtol=1e-5)
+    assert np.all(real < c.num_envs * c.num_steps)  # a random policy never survives 500 steps
+    assert steps[-1] >= 3000 and steps[-2] < 3000
+    assert np.all(m["episodes_completed"][:n] == c.num_envs)
+    if mode == "gae":
+        assert np.all(np.isfinite(m["v_loss"][:n])) and np.all(np.isfinite(m["explained_variance"][:n]))
+    else:
+        assert np.all(np.isnan(m["v_loss"][:n])) and np.all(np.isnan(m["explained_variance"][:n]))
+
+
+def test_episodic_vmapped_seeds_and_kl_option():
+    c = _grpo_config("Pendulum-v1", "grpo_rtg", total_timesteps=1600 * 2, grpo_kl_coef=0.04)
+    rs, m = jax.jit(jax.vmap(ppo_jax.make_train(c)))(jax.random.split(jax.random.PRNGKey(0), 2))
+    assert m["ref_kl"].shape == (2, c.num_updates)
+    np.testing.assert_array_equal(m["env_steps"][:, :2], [[1600, 3200], [1600, 3200]])
+    assert np.all(np.asarray(m["ref_kl"][:, :2]) >= 0)
+    assert not np.allclose(m["episodic_return"][0, :2], m["episodic_return"][1, :2])

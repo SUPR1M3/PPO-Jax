@@ -11,6 +11,7 @@ Layout (each section names the part of the paper it implements):
     4. Environment wrappers   -- vectorized envs, auto-reset, logging, normalization
     5. Transition             -- rollout storage (paper Algorithm 1, "run policy for T timesteps")
     6. GAE                    -- advantage estimation (paper eq. 11-12)
+    6b. Group-relative advantages -- critic-free GRPO advantages (Shao et al. 2024)
     7. PPO loss               -- clipped surrogate + value + entropy (paper eq. 7, 9)
     8. make_train             -- the full training loop (paper Algorithm 1)
     9. Plotting / CLI
@@ -66,6 +67,20 @@ class PPOConfig:
     ent_coef: float = 0.01  # c2
     clip_vloss: bool = False  # optional value-function clipping
 
+    # --- Advantage estimator / rollout (GRPO extension, Shao et al. 2024 Sec. 4.1) ---
+    # advantage_mode: "gae" (critic + GAE, the PPO baseline) | "grpo_episode" (one
+    # group-normalized episode return per episode) | "grpo_rtg" (reward-to-go normalized
+    # per timestep within the group). The GRPO modes need rollout_mode="episodic".
+    advantage_mode: str = "gae"
+    # rollout_mode: "fixed" (num_steps window with auto-reset, the baseline) | "episodic"
+    # (every update resets all envs and runs exactly one full episode per env; envs in a
+    # group of group_size share the initial state).
+    rollout_mode: str = "fixed"
+    group_size: int = 8  # G: episodes per group (episodic mode only)
+    use_critic: bool = True  # False: no value head, no value loss (GRPO modes)
+    grpo_kl_coef: float = 0.0  # beta of the KL(pi || pi_init) penalty; 0 = off (default)
+    minibatch_adv_norm: bool = True  # per-minibatch advantage normalization (baseline: on)
+
     # --- Normalization wrappers ---
     normalize_obs: bool = False
     normalize_reward: bool = False
@@ -92,6 +107,26 @@ class PPOConfig:
         )
         assert 0.0 < self.gamma <= 1.0 and 0.0 <= self.gae_lambda <= 1.0
         assert self.clip_eps > 0.0
+        assert self.advantage_mode in ("gae", "grpo_episode", "grpo_rtg"), self.advantage_mode
+        assert self.rollout_mode in ("fixed", "episodic"), self.rollout_mode
+        if self.advantage_mode != "gae":
+            assert self.rollout_mode == "episodic", "GRPO advantages need complete episodes"
+            assert not self.use_critic, "GRPO modes are critic-free: set use_critic=False"
+        else:
+            assert self.use_critic, "GAE needs a critic"
+        if self.episodic:
+            assert self.env_backend == "gymnax", "episodic rollouts are implemented for gymnax"
+            assert self.num_envs % self.group_size == 0, (
+                f"num_envs ({self.num_envs}) must be num_groups x group_size ({self.group_size})"
+            )
+
+    @property
+    def episodic(self) -> bool:
+        return self.rollout_mode == "episodic"
+
+    @property
+    def num_groups(self) -> int:
+        return self.num_envs // self.group_size
 
     # --- Derived values ---
     @property
@@ -105,7 +140,13 @@ class PPOConfig:
 
     @property
     def num_updates(self) -> int:
-        """Outer-loop iterations. Any remainder of total_timesteps is dropped."""
+        """Outer-loop iterations. Any remainder of total_timesteps is dropped.
+
+        Episodic mode: the real steps per update vary (episodes end early), so training runs
+        until total_timesteps REAL steps are spent; this is then only the static size of the
+        metrics buffer -- an upper bound, since every env takes >= 1 real step per update."""
+        if self.episodic:
+            return -(-self.total_timesteps // self.num_envs)
         return self.total_timesteps // self.batch_size
 
 
@@ -168,8 +209,16 @@ def make_config(env_name: str, **overrides) -> PPOConfig:
     if env_name not in ENV_PRESETS:
         raise ValueError(f"no preset for {env_name!r}; known: {sorted(ENV_PRESETS)}")
     defaults, env_overrides = ENV_PRESETS[env_name]
-    base = PPOConfig(env_name=env_name, **{**defaults, **env_overrides})
-    return dataclasses.replace(base, **overrides)
+    kwargs = {**defaults, **env_overrides, **overrides}
+    if kwargs.get("rollout_mode") == "episodic" and "num_steps" not in overrides:
+        # One full episode per env per update: T = the env's time limit.
+        kwargs["num_steps"] = max_episode_steps(env_name)
+    return PPOConfig(env_name=env_name, **kwargs)
+
+
+def max_episode_steps(env_name: str) -> int:
+    """Time limit of a gymnax env (CartPole-v1: 500, Pendulum-v1: 200)."""
+    return int(gymnax.make(env_name)[1].max_steps_in_episode)
 
 
 # =============================================================================
@@ -263,7 +312,9 @@ class ActorCritic(nn.Module):
     "If using a neural network architecture that shares parameters between the policy
     and value function, we must use a loss function that combines ...").
 
-    Returns (pi, value) where value has the batch shape of obs (trailing dim squeezed)."""
+    Returns (pi, value) where value has the batch shape of obs (trailing dim squeezed).
+    With use_critic=False (GRPO modes) there is no critic at all -- no parameters -- and the
+    returned value is all zeros so the rest of the code keeps one interface."""
 
     action_dim: int
     continuous: bool = False
@@ -271,6 +322,7 @@ class ActorCritic(nn.Module):
     num_layers: int = 2
     shared_trunk: bool = False
     activation: str = "tanh"
+    use_critic: bool = True
 
     @nn.compact
     def __call__(self, obs: jnp.ndarray):
@@ -279,7 +331,7 @@ class ActorCritic(nn.Module):
             actor_h = critic_h = mlp("trunk")(obs)
         else:
             actor_h = mlp("actor_trunk")(obs)
-            critic_h = mlp("critic_trunk")(obs)
+            critic_h = mlp("critic_trunk")(obs) if self.use_critic else None
 
         # Policy head: logits (discrete) or Gaussian mean (continuous).
         out = _dense(self.action_dim, 0.01, name="actor_head")(actor_h)
@@ -290,6 +342,8 @@ class ActorCritic(nn.Module):
         else:
             pi = Categorical(out)
 
+        if not self.use_critic:
+            return pi, jnp.zeros(obs.shape[:-1])
         value = _dense(1, 1.0, name="critic_head")(critic_h)
         return pi, jnp.squeeze(value, axis=-1)
 
@@ -301,6 +355,7 @@ def make_network(config: "PPOConfig", action_dim: int) -> ActorCritic:
         hidden_size=config.hidden_size,
         num_layers=config.num_layers,
         shared_trunk=config.shared_trunk,
+        use_critic=config.use_critic,
     )
 
 
@@ -317,8 +372,9 @@ def make_network(config: "PPOConfig", action_dim: int) -> ActorCritic:
 #     FlattenObservation            (only if obs is not 1-D)
 #     ClipAction                    (continuous only)
 #     AutoResetWrapper              resets on done; info["terminal_obs"] = pre-reset obs
+#       | EpisodicWrapper           (episodic mode) no reset: freezes after done, info["valid"]
 #     LogWrapper                    episodic return/length (raw rewards)
-#     VecEnv                        jax.vmap over num_envs
+#     VecEnv                        jax.vmap over num_envs (episodic: grouped reset keys)
 #     NormalizeVecObservation       stats shared across envs (optional)
 #     NormalizeVecReward            stats shared across envs (optional)
 #
@@ -341,6 +397,12 @@ class Wrapper:
 
     def step(self, key, state, action):
         return self._env.step(key, state, action)
+
+    def reset_keep_stats(self, key, state):
+        """Start new episodes in every env but keep running statistics (obs / reward
+        normalization) from `state`. Only the normalization wrappers hold such statistics,
+        so every other layer simply resets."""
+        return self.reset(key)
 
 
 class GymnaxAdapter:
@@ -447,6 +509,42 @@ class AutoResetWrapper(Wrapper):
 
 
 @struct.dataclass
+class EpisodicState:
+    env_state: Any
+    obs: jnp.ndarray  # last real observation (returned again once the episode is over)
+    alive: jnp.ndarray  # bool: the episode has not ended yet
+
+
+class EpisodicWrapper(Wrapper):
+    """Episodic (GRPO) rollouts: exactly one episode per env, NO auto-reset.
+
+    info["valid"] = 1 for the steps of the episode, up to and including the step where it
+    ends, and 0 afterwards. Once the episode is over the env is frozen at its final state
+    (obs repeated, reward 0, done/terminated/truncated 0), so padded steps carry finite,
+    harmless values: no NaNs can leak into masked gradients, and episode logging sees
+    exactly one `done` per env."""
+
+    def reset(self, key):
+        obs, env_state = self._env.reset(key)
+        return obs, EpisodicState(env_state, obs, jnp.ones((), bool))
+
+    def step(self, key, state, action):
+        obs, env_state, reward, done, info = self._env.step(key, state.env_state, action)
+        alive = state.alive
+        keep = lambda new, old: jnp.where(alive, new, old)
+        env_state = jax.tree.map(keep, env_state, state.env_state)
+        obs = keep(obs, state.obs)
+        info = {
+            "terminated": info["terminated"] & alive,
+            "truncated": info["truncated"] & alive,
+            "terminal_obs": obs,  # no reset, so s_{t+1} is simply the returned obs
+            "valid": alive,
+        }
+        reward, done = jnp.where(alive, reward, 0.0), done & alive
+        return obs, EpisodicState(env_state, obs, alive & ~done), reward, done, info
+
+
+@struct.dataclass
 class LogEnvState:
     env_state: Any
     episode_returns: jnp.ndarray
@@ -488,14 +586,24 @@ class LogWrapper(Wrapper):
 
 
 class VecEnv(Wrapper):
-    """num_envs independent copies via jax.vmap. Takes ONE key and splits it per env."""
+    """num_envs independent copies via jax.vmap. Takes ONE key and splits it per env.
 
-    def __init__(self, env, num_envs: int):
+    group_size > 1 (GRPO groups): the key is split into num_envs // group_size reset keys,
+    each repeated group_size times, so the envs of a group start from the SAME initial
+    state -- the analogue of G completions of one prompt. Only action sampling (and env
+    step noise, none for CartPole/Pendulum) then differs within a group."""
+
+    def __init__(self, env, num_envs: int, group_size: int = 1):
         super().__init__(env)
-        self.num_envs = num_envs
+        self.num_envs, self.group_size = num_envs, group_size
 
     def reset(self, key):
-        return jax.vmap(self._env.reset)(jax.random.split(key, self.num_envs))
+        if self.group_size == 1:
+            keys = jax.random.split(key, self.num_envs)  # unchanged baseline behaviour
+        else:
+            keys = jax.random.split(key, self.num_envs // self.group_size)
+            keys = jnp.repeat(keys, self.group_size, axis=0)  # [g0 x G, g1 x G, ...]
+        return jax.vmap(self._env.reset)(keys)
 
     def step(self, key, state, action):
         keys = jax.random.split(key, self.num_envs)
@@ -514,9 +622,17 @@ class RunningMeanStd:
     def create(cls, shape=()):
         return cls(jnp.zeros(shape), jnp.ones(shape), jnp.asarray(1e-4))
 
-    def update(self, x: jnp.ndarray) -> "RunningMeanStd":
-        """x has a leading batch dimension."""
-        batch_mean, batch_var, batch_count = x.mean(0), x.var(0), x.shape[0]
+    def update(self, x: jnp.ndarray, mask: jnp.ndarray | None = None) -> "RunningMeanStd":
+        """x has a leading batch dimension. mask (episodic mode) selects the rows that are
+        real env steps; padded steps after an episode ended must not move the statistics."""
+        if mask is None:
+            batch_mean, batch_var, batch_count = x.mean(0), x.var(0), x.shape[0]
+        else:
+            w = mask.reshape(mask.shape + (1,) * (x.ndim - 1)).astype(x.dtype)
+            batch_count = mask.sum().astype(x.dtype)
+            n = jnp.maximum(batch_count, 1.0)
+            batch_mean = (w * x).sum(0) / n
+            batch_var = (w * (x - batch_mean) ** 2).sum(0) / n
         delta = batch_mean - self.mean
         total = self.count + batch_count
         mean = self.mean + delta * batch_count / total
@@ -548,9 +664,14 @@ class NormalizeVecObservation(Wrapper):
 
     def step(self, key, state, action):
         obs, env_state, reward, done, info = self._env.step(key, state.env_state, action)
-        rms = state.obs_rms.update(obs)
+        rms = state.obs_rms.update(obs, info.get("valid"))
         info = {**info, "terminal_obs": self._normalize(info["terminal_obs"], rms)}
         return self._normalize(obs, rms), NormObsState(env_state, rms), reward, done, info
+
+    def reset_keep_stats(self, key, state):
+        obs, env_state = self._env.reset_keep_stats(key, state.env_state)
+        rms = state.obs_rms.update(obs)
+        return self._normalize(obs, rms), NormObsState(env_state, rms)
 
 
 @struct.dataclass
@@ -577,10 +698,14 @@ class NormalizeVecReward(Wrapper):
     def step(self, key, state, action):
         obs, env_state, reward, done, info = self._env.step(key, state.env_state, action)
         ret = state.discounted_return * self.gamma + reward
-        rms = state.return_rms.update(ret)
+        rms = state.return_rms.update(ret, info.get("valid"))
         reward = jnp.clip(reward / jnp.sqrt(rms.var + 1e-8), -self.clip, self.clip)
         ret = jnp.where(done, 0.0, ret)
         return obs, NormRewardState(env_state, rms, ret), reward, done, info
+
+    def reset_keep_stats(self, key, state):
+        obs, env_state = self._env.reset_keep_stats(key, state.env_state)
+        return obs, NormRewardState(env_state, state.return_rms, jnp.zeros(obs.shape[0]))
 
 
 def make_env(config: "PPOConfig"):
@@ -597,9 +722,15 @@ def make_env(config: "PPOConfig"):
         env = FlattenObservation(env)
     if env.continuous:
         env = ClipAction(env)
-    env = AutoResetWrapper(env)
+    if config.episodic:
+        assert config.num_steps == env.params.max_steps_in_episode, (
+            "episodic mode runs exactly one full episode: num_steps must equal the time limit"
+        )
+        env = EpisodicWrapper(env)
+    else:
+        env = AutoResetWrapper(env)
     env = LogWrapper(env)
-    env = VecEnv(env, config.num_envs)
+    env = VecEnv(env, config.num_envs, config.group_size if config.episodic else 1)
     if config.normalize_obs:
         env = NormalizeVecObservation(env)
     if config.normalize_reward:
@@ -695,6 +826,79 @@ def calculate_gae(traj: Transition, last_val: jnp.ndarray, gamma: float, gae_lam
 
 
 # =============================================================================
+# 6b. Group-relative advantages (GRPO, Shao et al. 2024)
+# =============================================================================
+# GRPO ("DeepSeekMath", Shao et al. 2024, Sec. 4.1) drops the critic: for each prompt it
+# samples a group of G outputs, scores them, and uses the group itself as the baseline:
+#
+#     A_i = (R_i - mean({R_1..R_G})) / std({R_1..R_G})          (outcome supervision, Sec. 4.1.2)
+#
+# and every token of output i gets the same A_i. Here a "prompt" is a shared initial state
+# and an "output" is one episode (see VecEnv group_size and EpisodicWrapper). Inputs are
+# time-major (T, N) arrays with N = num_groups * group_size, envs of group g at columns
+# [g*G, (g+1)*G). `valid` masks padded steps after an episode ended. Outputs are 0 on
+# padded steps and carry no gradient.
+GRPO_EPS = 1e-8
+
+
+def _group_stats(x: jnp.ndarray, mask: jnp.ndarray, group_size: int):
+    """Masked mean / std (population, ddof=0) over the last axis split into groups.
+    x, mask: (..., N). Returns mean, std broadcast back to (..., N)."""
+    shape = x.shape
+    xg = x.reshape(shape[:-1] + (-1, group_size))
+    mg = mask.reshape(xg.shape).astype(x.dtype)
+    n = jnp.maximum(mg.sum(-1, keepdims=True), 1.0)
+    mean = (mg * xg).sum(-1, keepdims=True) / n
+    std = jnp.sqrt((mg * (xg - mean) ** 2).sum(-1, keepdims=True) / n)
+    bcast = lambda a: jnp.broadcast_to(a, xg.shape).reshape(shape)
+    return bcast(mean), bcast(std)
+
+
+def grpo_episode_advantages(reward: jnp.ndarray, valid: jnp.ndarray, group_size: int):
+    """Pure GRPO: one scalar per episode, R_i = sum_t r_t (undiscounted episode return, the
+    "outcome reward"), normalized within its group; every step of episode i gets A_i.
+
+    With no time information, an action early in a long episode and the action that ended
+    it get identical credit -- this is exactly the step-level credit assignment that GAE
+    provides and GRPO gives up."""
+    valid_f = valid.astype(reward.dtype)
+    returns = (reward * valid_f).sum(0)  # (N,)
+    mean, std = _group_stats(returns, jnp.ones_like(valid[0]), group_size)
+    adv = (returns - mean) / (std + GRPO_EPS)
+    return jax.lax.stop_gradient(adv[None, :] * valid_f)
+
+
+def reward_to_go(reward: jnp.ndarray, done: jnp.ndarray, gamma: float):
+    """G_t = sum_{k>=t} gamma^{k-t} r_k within the episode (reverse scan; the sum is cut at
+    done so it never crosses an episode boundary). This is the lambda=1, V=0 limit of
+    GAE (paper eq. 11-12): a Monte Carlo return with no bootstrap."""
+
+    def _step(g_next, x):
+        r, d = x
+        g = r + gamma * (1.0 - d) * g_next
+        return g, g
+
+    _, g = jax.lax.scan(_step, jnp.zeros_like(reward[0]), (reward, done.astype(reward.dtype)), reverse=True)
+    return g
+
+
+def grpo_rtg_advantages(reward, done, valid, group_size: int, gamma: float):
+    """Critic-free with time information: normalize the reward-to-go G_t against the other
+    members of the group AT THE SAME TIMESTEP t, using only members still alive at t:
+
+        A_{i,t} = (G_{i,t} - mean_{j alive at t} G_{j,t}) / (std_{j alive at t} G_{j,t} + eps)
+
+    (closest to GRPO's process-supervision variant, Shao et al. 2024 Sec. 4.1.3, with the
+    per-step reward replaced by the reward-to-go). The group mean at t acts as a time-
+    dependent baseline b(s_0, t) shared by episodes with the same start. If only one member
+    is alive at t, its advantage is 0 (no comparison is possible)."""
+    g = reward_to_go(reward, done, gamma)
+    mean, std = _group_stats(g, valid, group_size)
+    adv = (g - mean) / (std + GRPO_EPS)
+    return jax.lax.stop_gradient(adv * valid.astype(reward.dtype))
+
+
+# =============================================================================
 # 7. PPO loss -- clipped surrogate objective L^CLIP + c1 L^VF - c2 S (paper eq. 7, 9)
 # =============================================================================
 class Batch(NamedTuple):
@@ -706,9 +910,21 @@ class Batch(NamedTuple):
     value: jnp.ndarray  # V_old(s), used for optional value clipping
     advantages: jnp.ndarray
     targets: jnp.ndarray
+    # Episodic mode: 1 for real env steps, 0 for padding after an episode ended. None for
+    # the fixed-window baseline (every sample is real), which keeps its exact code path.
+    mask: jnp.ndarray | None = None
 
 
-def clipped_surrogate(ratio, advantages, clip_eps):
+def masked_mean(x, mask=None):
+    """Mean over the samples with mask == 1 (plain mean if mask is None). Uses `where`,
+    not multiplication, so padded samples contribute exactly zero value AND zero gradient."""
+    if mask is None:
+        return jnp.mean(x)
+    mask = mask.astype(bool)
+    return jnp.sum(jnp.where(mask, x, 0.0)) / jnp.maximum(mask.sum(), 1)
+
+
+def clipped_surrogate(ratio, advantages, clip_eps, mask=None):
     """Negated clipped surrogate objective (paper eq. 7):
 
         L^CLIP = E[ min(r_t A_t, clip(r_t, 1-eps, 1+eps) A_t) ]
@@ -718,46 +934,82 @@ def clipped_surrogate(ratio, advantages, clip_eps):
     is no incentive to move the policy further in that direction."""
     unclipped = ratio * advantages
     clipped = jnp.clip(ratio, 1.0 - clip_eps, 1.0 + clip_eps) * advantages
-    return -jnp.mean(jnp.minimum(unclipped, clipped))
+    return -masked_mean(jnp.minimum(unclipped, clipped), mask)
 
 
-def ppo_loss(params, apply_fn, batch: Batch, config: PPOConfig):
+def ppo_loss(params, apply_fn, batch: Batch, config: PPOConfig, ref_params=None):
     """Total loss = -L^CLIP + c1 L^VF - c2 S  (paper eq. 9, written as a loss to minimize).
+
+    Episodic mode (batch.mask set): every average is a masked mean over real steps, so
+    padded samples get zero gradient. Without a critic the value term is dropped and
+    v_loss is logged as NaN. With grpo_kl_coef > 0, + beta * KL(pi_theta || pi_ref) to the
+    initial policy (GRPO eq. 3-4; off by default, see PPOConfig).
 
     Returns (total_loss, aux) where aux holds the components and diagnostics."""
     pi, value = apply_fn(params, batch.obs)
     log_prob = pi.log_prob(batch.action)
+    mask = batch.mask
+    mmean = lambda x: masked_mean(x, mask)
 
     # Old log-probs and advantages are constants: no gradient flows into them.
     old_log_prob = jax.lax.stop_gradient(batch.log_prob)
-    advantages = jax.lax.stop_gradient(batch.advantages)
-    advantages = (advantages - advantages.mean()) / (advantages.std() + 1e-8)  # per minibatch
+    raw_advantages = advantages = jax.lax.stop_gradient(batch.advantages)
+    if mask is None:  # baseline path, unchanged
+        advantages = (advantages - advantages.mean()) / (advantages.std() + 1e-8)  # per minibatch
+    elif config.minibatch_adv_norm:
+        # Same per-minibatch normalization, with statistics over real steps only. For GRPO
+        # advantages this re-centres at the STEP-weighted mean: long episodes contribute
+        # more steps, so the centre shifts towards them (see adv_sign_flip_frac below).
+        adv_mean = mmean(advantages)
+        adv_std = jnp.sqrt(mmean((advantages - adv_mean) ** 2))
+        advantages = (advantages - adv_mean) / (adv_std + 1e-8)
 
     # Probability ratio r_t(theta) = pi_theta(a|s) / pi_theta_old(a|s)  (paper eq. 6)
     log_ratio = log_prob - old_log_prob
     ratio = jnp.exp(log_ratio)
-    pg_loss = clipped_surrogate(ratio, advantages, config.clip_eps)
+    pg_loss = clipped_surrogate(ratio, advantages, config.clip_eps, mask)
 
     # Value loss L^VF = (V(s) - V_targ)^2 (paper eq. 9), with the conventional 0.5 factor.
-    if config.clip_vloss:
+    if not config.use_critic:
+        v_loss = jnp.float32(jnp.nan)  # no critic: logged as NaN, not part of the loss
+    elif config.clip_vloss:
         # Optional: limit how far V moves from V_old per update, mirroring the policy clip.
         value_clipped = batch.value + jnp.clip(value - batch.value, -config.clip_eps, config.clip_eps)
-        v_loss = 0.5 * jnp.mean(
+        v_loss = 0.5 * mmean(
             jnp.maximum((value - batch.targets) ** 2, (value_clipped - batch.targets) ** 2)
         )
     else:
-        v_loss = 0.5 * jnp.mean((value - batch.targets) ** 2)
+        v_loss = 0.5 * mmean((value - batch.targets) ** 2)
 
     # Entropy bonus S[pi_theta] encourages exploration (paper eq. 9).
-    entropy = jnp.mean(pi.entropy())
+    entropy = mmean(pi.entropy())
 
-    total_loss = pg_loss + config.vf_coef * v_loss - config.ent_coef * entropy
+    if config.use_critic:
+        total_loss = pg_loss + config.vf_coef * v_loss - config.ent_coef * entropy
+    else:
+        total_loss = pg_loss - config.ent_coef * entropy
 
     # Diagnostics: KL(old || new) estimator (r - 1) - log r (unbiased, always >= 0),
     # and the fraction of samples whose ratio is outside the clip range.
-    approx_kl = jnp.mean((ratio - 1.0) - log_ratio)
-    clip_frac = jnp.mean(jnp.abs(ratio - 1.0) > config.clip_eps)
+    approx_kl = mmean((ratio - 1.0) - log_ratio)
+    clip_frac = mmean(jnp.abs(ratio - 1.0) > config.clip_eps)
     aux = dict(pg_loss=pg_loss, v_loss=v_loss, entropy=entropy, approx_kl=approx_kl, clip_frac=clip_frac)
+
+    if mask is not None:
+        # Fraction of real samples whose advantage SIGN is flipped by the minibatch
+        # normalization (0 if it only rescales). Evidence for whether it undoes the group
+        # normalization.
+        flipped = (raw_advantages * advantages < 0) & (raw_advantages != 0)
+        aux["adv_sign_flip_frac"] = mmean(flipped)
+
+    if config.grpo_kl_coef > 0.0:
+        # GRPO eq. 4 KL estimator (Schulman 2020 "k3"), unbiased and >= 0:
+        #   D_KL = pi_ref/pi_theta - log(pi_ref/pi_theta) - 1, with pi_ref = initial policy.
+        ref_pi, _ = apply_fn(jax.lax.stop_gradient(ref_params), batch.obs)
+        log_r = ref_pi.log_prob(batch.action) - log_prob
+        ref_kl = mmean(jnp.exp(log_r) - log_r - 1.0)
+        total_loss = total_loss + config.grpo_kl_coef * ref_kl
+        aux["ref_kl"] = ref_kl
     return total_loss, aux
 
 
@@ -788,18 +1040,28 @@ def make_minibatches(batch: Batch, key: jax.Array, num_minibatches: int) -> Batc
     )
 
 
-def ppo_update(train_state: TrainState, traj: Transition, advantages, targets, rng, config: PPOConfig):
+def ppo_update(train_state: TrainState, traj: Transition, advantages, targets, rng, config: PPOConfig,
+               mask=None, ref_params=None):
     """Optimize the surrogate for K epochs with minibatch SGD (paper Algorithm 1:
     "Optimize surrogate L wrt theta, with K epochs and minibatch size M <= NT").
 
+    Episodic mode passes mask = valid (T, N). Minibatching with a mask: rather than
+    gathering only the valid samples (a data-dependent count, which jit cannot shape), ALL
+    T*N slots are shuffled and split into equal minibatches as usual, and the loss is a
+    masked mean over the real samples in each minibatch. Shapes stay static, each real
+    sample is still used exactly once per epoch, and padded slots get zero gradient. The
+    number of real samples per minibatch varies around its expectation; a minibatch with
+    none gives a zero gradient (practically impossible here: even a failing CartPole group
+    has ~70 real steps spread over 4 minibatches).
+
     Returns (train_state, rng, metrics) with each metric of shape (update_epochs, num_minibatches)."""
-    batch = Batch(traj.obs, traj.action, traj.log_prob, traj.value, advantages, targets)
+    batch = Batch(traj.obs, traj.action, traj.log_prob, traj.value, advantages, targets, mask)
     # (num_steps, num_envs, ...) -> (num_steps * num_envs, ...)
     batch = jax.tree.map(lambda x: x.reshape((config.batch_size,) + x.shape[2:]), batch)
 
     def _update_minibatch(train_state, minibatch):
         grad_fn = jax.value_and_grad(ppo_loss, has_aux=True)
-        (loss, aux), grads = grad_fn(train_state.params, train_state.apply_fn, minibatch, config)
+        (loss, aux), grads = grad_fn(train_state.params, train_state.apply_fn, minibatch, config, ref_params)
         train_state = train_state.apply_gradients(grads=grads)
         return train_state, {"total_loss": loss, **aux}
 
@@ -850,6 +1112,14 @@ def explained_variance(values, targets):
     return jnp.where(var_targets > 0, 1.0 - jnp.var(targets - values) / var_targets, jnp.nan)
 
 
+def masked_explained_variance(values, targets, mask):
+    """explained_variance over the real (mask == 1) steps only."""
+    mmean = lambda x: masked_mean(x, mask)
+    var = lambda x: mmean((x - mmean(x)) ** 2)
+    var_targets = var(targets)
+    return jnp.where(var_targets > 0, 1.0 - var(targets - values) / var_targets, jnp.nan)
+
+
 def make_train(config: PPOConfig):
     """Build env, network and optimizer (Python side), and return a pure function
     train(rng) -> (final RunnerState, metrics) that runs all of PPO (paper Algorithm 1):
@@ -861,7 +1131,11 @@ def make_train(config: PPOConfig):
             theta_old <- theta
 
     train is jit-able and vmap-able over rng: jax.jit(jax.vmap(make_train(c)))(keys).
-    metrics is a dict of arrays with leading dim num_updates."""
+    metrics is a dict of arrays with leading dim num_updates.
+
+    rollout_mode="episodic" uses make_train_episodic instead (GRPO and its GAE control)."""
+    if config.episodic:
+        return make_train_episodic(config)
     env = make_env(config)
     network = make_network(config, env.action_dim)
     tx, lr_fn = make_optimizer(config)
@@ -916,6 +1190,130 @@ def make_train(config: PPOConfig):
             _update_step, runner_state, jnp.arange(config.num_updates)
         )
         return runner_state, metrics
+
+    return train
+
+
+def make_train_episodic(config: PPOConfig):
+    """Training loop for episodic group rollouts (GRPO arms and the GAE control arm).
+
+        while real env steps < total_timesteps:
+            reset all envs (G envs per group share one reset key)   -> reset_keep_stats
+            run one full episode per env, no auto-reset             -> collect_rollout
+            advantages: GAE | grpo_episode | grpo_rtg               -> sections 6 / 6b
+            K epochs x minibatches of masked clipped-surrogate SGD  -> ppo_update(mask=valid)
+
+    Differences from make_train, all forced by variable-length episodes:
+      * the number of REAL steps per update varies, so the outer loop is a lax.while_loop
+        that stops once the real-step budget is spent (under vmap: once every seed is done).
+        Metrics are written into a NaN-padded buffer of static size config.num_updates;
+        rows after the last update stay NaN, and env_steps counts real steps only.
+      * LR annealing is linear in real env steps, lr = lr0 * (1 - steps / budget), held fixed
+        within an update (the baseline decays per optimizer step; same endpoints).
+      * normalization statistics are carried across the per-update resets."""
+    env = make_env(config)
+    network = make_network(config, env.action_dim)
+    budget, G = config.total_timesteps, config.group_size
+    tx = optax.chain(
+        optax.clip_by_global_norm(config.max_grad_norm),
+        optax.inject_hyperparams(optax.adam)(learning_rate=config.lr, eps=1e-5),
+    )
+
+    def set_lr(train_state, lr):
+        clip_state, adam_state = train_state.opt_state
+        adam_state = adam_state._replace(hyperparams={**adam_state.hyperparams, "learning_rate": lr})
+        return train_state.replace(opt_state=(clip_state, adam_state))
+
+    def advantages_fn(traj, valid):
+        if config.advantage_mode == "gae":
+            # Every episode has ended by step T, so the final bootstrap value is never used.
+            last_val = jnp.zeros(traj.reward.shape[1:])
+            return calculate_gae(traj, last_val, config.gamma, config.gae_lambda)
+        if config.advantage_mode == "grpo_episode":
+            adv = grpo_episode_advantages(traj.reward, valid, G)
+        else:
+            adv = grpo_rtg_advantages(traj.reward, traj.done, valid, G, config.gamma)
+        return adv, jnp.zeros_like(adv)  # no value targets
+
+    def train(rng):
+        rng, init_key, reset_key = jax.random.split(rng, 3)
+        obs, env_state = env.reset(reset_key)
+        params = network.init(init_key, obs)
+        train_state = TrainState.create(apply_fn=network.apply, params=params, tx=tx)
+        ref_params = params if config.grpo_kl_coef > 0.0 else None  # pi_ref = initial policy
+
+        def _update_step(train_state, env_state, rng, env_steps):
+            # 1. New episodes for every env; G envs per group share the initial state.
+            rng, reset_key = jax.random.split(rng)
+            obs, env_state = env.reset_keep_stats(reset_key, env_state)
+            env_state, _, rng, traj = collect_rollout(
+                env, train_state.apply_fn, train_state.params, env_state, obs, rng, config.num_steps
+            )
+            valid = traj.info["valid"]  # (T, N)
+
+            # 2. Advantages.
+            advantages, targets = advantages_fn(traj, valid)
+
+            # 3. K epochs of masked minibatch updates.
+            frac = jnp.clip(1.0 - env_steps / budget, 0.0, 1.0) if config.anneal_lr else 1.0
+            lr = jnp.float32(config.lr * frac)
+            train_state = set_lr(train_state, lr)
+            train_state, rng, loss_info = ppo_update(
+                train_state, traj, advantages, targets, rng, config, mask=valid, ref_params=ref_params
+            )
+
+            real_steps = valid.sum()
+            env_steps = env_steps + real_steps
+            ep_returns = traj.info["returned_episode_returns"][-1]  # each env ended exactly once
+            group_std = ep_returns.reshape(-1, G).std(-1).mean()
+            if config.use_critic:
+                ev = masked_explained_variance(traj.value, targets, valid)
+            else:
+                ev = jnp.float32(jnp.nan)
+            metrics = {
+                **episode_stats(traj.info),
+                **jax.tree.map(jnp.mean, loss_info),
+                "explained_variance": ev,
+                "learning_rate": lr,
+                "env_steps": env_steps,
+                "real_steps_per_update": real_steps,
+                # Fraction of real steps with zero advantage: GRPO gets no learning signal
+                # from a group whose members all did equally well (e.g. all reach 500).
+                "adv_zero_frac": masked_mean(jnp.abs(advantages) < 1e-6, valid),
+                "group_return_std": group_std,  # spread of raw returns within a group
+            }
+            metrics = {k: jnp.asarray(v, jnp.float32) for k, v in metrics.items()}
+            return train_state, env_state, rng, env_steps, metrics
+
+        # Static metrics buffer (NaN = update never ran), shaped by tracing one update.
+        shapes = jax.eval_shape(_update_step, train_state, env_state, rng, jnp.int32(0))[-1]
+        buffer = {k: jnp.full((config.num_updates,), jnp.nan, jnp.float32) for k in shapes}
+
+        def _cond(carry):
+            *_, env_steps, idx, _ = carry
+            return (env_steps < budget) & (idx < config.num_updates)
+
+        def _body(carry):
+            train_state, env_state, rng, env_steps, idx, buffer = carry
+            train_state, env_state, rng, env_steps, metrics = _update_step(
+                train_state, env_state, rng, env_steps
+            )
+            buffer = {k: buffer[k].at[idx].set(metrics[k]) for k in buffer}
+            if config.debug_print:
+                jax.debug.callback(
+                    lambda i, m: print(
+                        f"update {int(i):5d} | steps {int(m['env_steps']):>9d} | "
+                        f"return {float(m['episodic_return']):8.2f} | entropy {float(m['entropy']):6.3f} | "
+                        f"kl {float(m['approx_kl']):.4f} | clip {float(m['clip_frac']):.3f}"
+                    ) if int(i) % 20 == 0 else None,
+                    idx, metrics,
+                )
+            return train_state, env_state, rng, env_steps, idx + 1, buffer
+
+        carry = (train_state, env_state, rng, jnp.int32(0), jnp.int32(0), buffer)
+        train_state, env_state, rng, _, _, buffer = jax.lax.while_loop(_cond, _body, carry)
+        # last_obs is not carried between episodic updates (every update starts with a reset).
+        return RunnerState(train_state, env_state, jnp.zeros(()), rng), buffer
 
     return train
 
