@@ -353,6 +353,80 @@ def fig_advdiag(figdir):
     return path
 
 
+# Compact multi-panel versions for the 4-page report (same data as the figures above).
+def fig_report_returns(figdir):
+    plt = _plt()
+    fig, axes = plt.subplots(1, 2, figsize=(12, 3.9), facecolor=P.SURFACE)
+    for ax, env in zip(axes, ENVS):
+        for arm in ARMS:
+            m, _ = load("main", arm, env)
+            grid, y = P.curve_on_grid(m, "episodic_return", BUDGET[env])
+            _curve(ax, grid, y, ARM_COLORS[arm], ARM_STYLES[arm], ARM_LABELS[arm])
+        P._style_axes(ax, env, "episodic return")
+        ax.set_xlabel("real environment steps", color=P.TEXT_SECONDARY, fontsize=9)
+    _legend(axes[1])
+    fig.tight_layout()
+    path = os.path.join(figdir, "report_returns.png")
+    fig.savefig(path, dpi=200, facecolor=P.SURFACE)
+    plt.close(fig)
+    return path
+
+
+def fig_report_diagnostics(figdir):
+    plt = _plt()
+    panels = (("Pendulum-v1", "approx_kl", "Pendulum: approx. KL (old || new)"),
+              ("Pendulum-v1", "clip_frac", "Pendulum: clip fraction"),
+              ("Pendulum-v1", "entropy", "Pendulum: policy entropy"),
+              ("CartPole-v1", "adv_zero_frac", "CartPole: steps with zero advantage"))
+    fig, axes = plt.subplots(1, 4, figsize=(15, 3.4), facecolor=P.SURFACE)
+    for ax, (env, key, title) in zip(axes, panels):
+        for arm in ARMS:
+            m, _ = load("main", arm, env)
+            if key not in m:
+                continue
+            grid, y = P.curve_on_grid(m, key, BUDGET[env])
+            _curve(ax, grid, y, ARM_COLORS[arm], ARM_STYLES[arm], ARM_LABELS[arm])
+        P._style_axes(ax, title, key)
+        ax.set_xlabel("real environment steps", color=P.TEXT_SECONDARY, fontsize=9)
+        if key != "entropy":
+            ax.set_ylim(bottom=0)
+    _legend(axes[0])
+    axes[0].get_legend().set_visible(True)
+    for t in axes[0].get_legend().get_texts():
+        t.set_fontsize(7)
+    fig.tight_layout()
+    path = os.path.join(figdir, "report_diagnostics.png")
+    fig.savefig(path, dpi=200, facecolor=P.SURFACE)
+    plt.close(fig)
+    return path
+
+
+def fig_report_ablations(figdir):
+    plt = _plt()
+    fig, axes = plt.subplots(1, 3, figsize=(14, 3.4), facecolor=P.SURFACE)
+    for ax, env in zip(axes[:2], ENVS):
+        stats = [load("lambda", f"lambda_{lam}", env)[1] for lam in LAMBDAS]
+        ax.errorbar(LAMBDAS, [s["final_return_mean"] for s in stats], yerr=[s["final_return_std"] for s in stats],
+                    color=ARM_COLORS["ppo_baseline"], marker="o", markersize=7, linewidth=2, capsize=4)
+        P._style_axes(ax, f"{env}: final return vs GAE λ", "final return")
+        ax.xaxis.set_major_formatter(lambda v, _: f"{v:g}")
+        ax.set_xticks(LAMBDAS)
+        ax.set_xlabel("GAE λ", color=P.TEXT_SECONDARY, fontsize=9)
+    ax = axes[2]
+    for arm, color, style, label in (("norm_on", ARM_COLORS["ppo_baseline"], "-", "normalization ON"),
+                                     ("norm_off", ARM_COLORS["ppo_gae_episodic"], "--", "normalization OFF")):
+        m, _ = load("norm", arm, "Pendulum-v1")
+        grid, y = P.curve_on_grid(m, "episodic_return", BUDGET["Pendulum-v1"])
+        _curve(ax, grid, y, color, style, label)
+    P._style_axes(ax, "Pendulum-v1: obs + reward normalization", "episodic return")
+    _legend(ax)
+    fig.tight_layout()
+    path = os.path.join(figdir, "report_ablations.png")
+    fig.savefig(path, dpi=200, facecolor=P.SURFACE)
+    plt.close(fig)
+    return path
+
+
 def tables():
     """Markdown + JSON tables of every result (final return = mean over the last 10 updates
     of each seed, then mean ± std over seeds)."""
@@ -399,6 +473,7 @@ def suite_figures(smoke=False):
     os.makedirs(figdir, exist_ok=True)
     paths = [fig_returns(e, figdir) for e in ENVS] + [fig_diagnostics(e, figdir) for e in ENVS]
     paths += [fig_lambda(figdir), fig_norm(figdir), fig_advdiag(figdir)]
+    paths += [fig_report_returns(figdir), fig_report_diagnostics(figdir), fig_report_ablations(figdir)]
     for p in paths:
         print("saved", p)
     tables()
