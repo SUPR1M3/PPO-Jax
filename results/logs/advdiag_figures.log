@@ -1,0 +1,70 @@
+JAX 0.11.2 on [CpuDevice(id=0)]
+{
+  "env": "CartPole-v1",
+  "trained_real_steps": 501891.0,
+  "batch_episodes": 128,
+  "batch_real_steps": 46084,
+  "mean_episode_return": 360.03125,
+  "groups_with_zero_return_spread": 0,
+  "num_groups": 16,
+  "corr_gae_vs_grpo_episode": 0.16340625092114716,
+  "corr_gae_vs_grpo_rtg": 0.39686780809855937,
+  "mean_within_episode_std": {
+    "gae": 0.9636929035186768,
+    "grpo_episode": 6.722257239744067e-08,
+    "grpo_rtg": 0.4106108844280243
+  }
+}
+{
+  "env": "Pendulum-v1",
+  "trained_real_steps": 1000000.0,
+  "batch_episodes": 128,
+  "batch_real_steps": 25600,
+  "mean_episode_return": -197.99488830566406,
+  "groups_with_zero_return_spread": 0,
+  "num_groups": 16,
+  "corr_gae_vs_grpo_episode": -0.01492073812406776,
+  "corr_gae_vs_grpo_rtg": 0.007345415167608918,
+  "mean_within_episode_std": {
+    "gae": 0.8833386898040771,
+    "grpo_episode": 6.746267899870872e-08,
+    "grpo_rtg": 0.8693443536758423
+  }
+}
+
+total wall-clock: 40s
+JAX 0.11.2 on [CpuDevice(id=0)]
+saved results/figures/returns_CartPole-v1.png
+saved results/figures/returns_Pendulum-v1.png
+saved results/figures/diagnostics_CartPole-v1.png
+saved results/figures/diagnostics_Pendulum-v1.png
+saved results/figures/lambda_sweep.png
+saved results/figures/norm_ablation.png
+saved results/figures/advantage_diagnostic.png
+## Main comparison (final return, mean ± std over 5 seeds)
+
+| Arm | CartPole-v1 | Pendulum-v1 | wall-clock (train s) |
+|---|---|---|---|
+| PPO baseline (GAE, fixed window) | 480.0 ± 32.0 | -159.5 ± 6.6 | 33 / 117 |
+| PPO + GAE, episodic groups (control) | 416.3 ± 32.7 | -198.0 ± 34.1 | 41 / 140 |
+| GRPO-episode (critic-free) | 493.0 ± 4.9 | -538.3 ± 122.6 | 16 / 79 |
+| GRPO-rtg (critic-free) | 492.6 ± 3.7 | -300.3 ± 59.2 | 17 / 79 |
+
+## GAE λ sweep (baseline PPO)
+
+| λ | CartPole-v1 | Pendulum-v1 |
+|---|---|---|
+| 0.8 | 389.8 ± 135.5 | -160.0 ± 6.4 |
+| 0.9 | 399.9 ± 110.5 | -159.3 ± 7.9 |
+| 0.95 | 480.0 ± 32.0 | -159.5 ± 6.6 |
+| 0.99 | 451.7 ± 63.6 | -158.0 ± 7.0 |
+
+## Pendulum normalization ablation (baseline PPO)
+
+| obs + reward norm | Pendulum-v1 |
+|---|---|
+| ON | -159.5 ± 6.6 |
+| OFF | -163.0 ± 5.6 |
+
+
+total wall-clock: 3s

@@ -1,0 +1,276 @@
+{
+  "main": {
+    "ppo_baseline": {
+      "CartPole-v1": {
+        "final_return_mean": 480.0,
+        "final_return_std": 31.97,
+        "final_return_per_seed": [
+          500.0,
+          500.0,
+          488.55,
+          416.62,
+          494.82
+        ],
+        "train_seconds": 32.53,
+        "compile_seconds": 3.97,
+        "env_steps_total": 2498560
+      },
+      "Pendulum-v1": {
+        "final_return_mean": -159.46,
+        "final_return_std": 6.6,
+        "final_return_per_seed": [
+          -148.28,
+          -164.89,
+          -155.49,
+          -164.87,
+          -163.76
+        ],
+        "train_seconds": 117.41,
+        "compile_seconds": 3.44,
+        "env_steps_total": 4997120
+      }
+    },
+    "ppo_gae_episodic": {
+      "CartPole-v1": {
+        "final_return_mean": 416.27,
+        "final_return_std": 32.67,
+        "final_return_per_seed": [
+          468.8,
+          384.11,
+          438.95,
+          387.57,
+          401.94
+        ],
+        "train_seconds": 40.85,
+        "compile_seconds": 3.78,
+        "env_steps_total": 2508613
+      },
+      "Pendulum-v1": {
+        "final_return_mean": -197.96,
+        "final_return_std": 34.11,
+        "final_return_per_seed": [
+          -234.96,
+          -148.55,
+          -166.33,
+          -215.77,
+          -224.23
+        ],
+        "train_seconds": 139.82,
+        "compile_seconds": 4.59,
+        "env_steps_total": 5000000
+      }
+    },
+    "grpo_episode": {
+      "CartPole-v1": {
+        "final_return_mean": 492.98,
+        "final_return_std": 4.9,
+        "final_return_per_seed": [
+          495.36,
+          485.09,
+          491.34,
+          500.0,
+          493.12
+        ],
+        "train_seconds": 15.73,
+        "compile_seconds": 3.29,
+        "env_steps_total": 2513165
+      },
+      "Pendulum-v1": {
+        "final_return_mean": -538.26,
+        "final_return_std": 122.6,
+        "final_return_per_seed": [
+          -692.7,
+          -651.96,
+          -535.39,
+          -445.51,
+          -365.74
+        ],
+        "train_seconds": 79.41,
+        "compile_seconds": 2.81,
+        "env_steps_total": 5000000
+      }
+    },
+    "grpo_rtg": {
+      "CartPole-v1": {
+        "final_return_mean": 492.57,
+        "final_return_std": 3.68,
+        "final_return_per_seed": [
+          493.5,
+          496.23,
+          488.43,
+          496.61,
+          488.1
+        ],
+        "train_seconds": 16.86,
+        "compile_seconds": 3.35,
+        "env_steps_total": 2510696
+      },
+      "Pendulum-v1": {
+        "final_return_mean": -300.32,
+        "final_return_std": 59.21,
+        "final_return_per_seed": [
+          -294.0,
+          -223.7,
+          -296.12,
+          -281.43,
+          -406.35
+        ],
+        "train_seconds": 79.27,
+        "compile_seconds": 2.51,
+        "env_steps_total": 5000000
+      }
+    }
+  },
+  "lambda": {
+    "0.8": {
+      "CartPole-v1": {
+        "final_return_mean": 389.82,
+        "final_return_std": 135.49,
+        "final_return_per_seed": [
+          205.4,
+          243.68,
+          500.0,
+          500.0,
+          500.0
+        ],
+        "train_seconds": 33.63,
+        "compile_seconds": 3.54,
+        "env_steps_total": 2498560
+      },
+      "Pendulum-v1": {
+        "final_return_mean": -159.97,
+        "final_return_std": 6.41,
+        "final_return_per_seed": [
+          -152.31,
+          -164.81,
+          -151.96,
+          -164.81,
+          -165.97
+        ],
+        "train_seconds": 120.91,
+        "compile_seconds": 3.49,
+        "env_steps_total": 4997120
+      }
+    },
+    "0.9": {
+      "CartPole-v1": {
+        "final_return_mean": 399.93,
+        "final_return_std": 110.54,
+        "final_return_per_seed": [
+          500.0,
+          317.13,
+          488.3,
+          222.93,
+          471.28
+        ],
+        "train_seconds": 33.23,
+        "compile_seconds": 3.56,
+        "env_steps_total": 2498560
+      },
+      "Pendulum-v1": {
+        "final_return_mean": -159.26,
+        "final_return_std": 7.93,
+        "final_return_per_seed": [
+          -150.12,
+          -165.27,
+          -149.41,
+          -163.19,
+          -168.31
+        ],
+        "train_seconds": 118.16,
+        "compile_seconds": 3.39,
+        "env_steps_total": 4997120
+      }
+    },
+    "0.95": {
+      "CartPole-v1": {
+        "final_return_mean": 480.0,
+        "final_return_std": 31.97,
+        "final_return_per_seed": [
+          500.0,
+          500.0,
+          488.55,
+          416.62,
+          494.82
+        ],
+        "train_seconds": 35.49,
+        "compile_seconds": 3.47,
+        "env_steps_total": 2498560
+      },
+      "Pendulum-v1": {
+        "final_return_mean": -159.46,
+        "final_return_std": 6.6,
+        "final_return_per_seed": [
+          -148.28,
+          -164.89,
+          -155.49,
+          -164.87,
+          -163.76
+        ],
+        "train_seconds": 120.79,
+        "compile_seconds": 4.15,
+        "env_steps_total": 4997120
+      }
+    },
+    "0.99": {
+      "CartPole-v1": {
+        "final_return_mean": 451.67,
+        "final_return_std": 63.61,
+        "final_return_per_seed": [
+          416.02,
+          500.0,
+          500.0,
+          342.33,
+          500.0
+        ],
+        "train_seconds": 33.82,
+        "compile_seconds": 3.96,
+        "env_steps_total": 2498560
+      },
+      "Pendulum-v1": {
+        "final_return_mean": -157.96,
+        "final_return_std": 6.97,
+        "final_return_per_seed": [
+          -147.87,
+          -165.48,
+          -152.14,
+          -159.38,
+          -164.92
+        ],
+        "train_seconds": 120.64,
+        "compile_seconds": 3.8,
+        "env_steps_total": 4997120
+      }
+    }
+  },
+  "norm": {
+    "norm_on": {
+      "final_return_mean": -159.46,
+      "final_return_std": 6.6,
+      "final_return_per_seed": [
+        -148.28,
+        -164.89,
+        -155.49,
+        -164.87,
+        -163.76
+      ],
+      "train_seconds": 118.7,
+      "compile_seconds": 3.35,
+      "env_steps_total": 4997120
+    },
+    "norm_off": {
+      "final_return_mean": -163.02,
+      "final_return_std": 5.61,
+      "final_return_per_seed": [
+        -154.41,
+        -166.99,
+        -158.89,
+        -169.85,
+        -164.95
+      ],
+      "train_seconds": 121.87,
+      "compile_seconds": 2.46,
+      "env_steps_total": 4997120
+    }
+  }
+}

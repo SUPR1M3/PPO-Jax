@@ -1,0 +1,16 @@
+{
+  "env": "Pendulum-v1",
+  "trained_real_steps": 1000000.0,
+  "batch_episodes": 128,
+  "batch_real_steps": 25600,
+  "mean_episode_return": -197.99488830566406,
+  "groups_with_zero_return_spread": 0,
+  "num_groups": 16,
+  "corr_gae_vs_grpo_episode": -0.01492073812406776,
+  "corr_gae_vs_grpo_rtg": 0.007345415167608918,
+  "mean_within_episode_std": {
+    "gae": 0.8833386898040771,
+    "grpo_episode": 6.746267899870872e-08,
+    "grpo_rtg": 0.8693443536758423
+  }
+}

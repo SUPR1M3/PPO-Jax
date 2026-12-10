@@ -1,0 +1,16 @@
+{
+  "env": "CartPole-v1",
+  "trained_real_steps": 501891.0,
+  "batch_episodes": 128,
+  "batch_real_steps": 46084,
+  "mean_episode_return": 360.03125,
+  "groups_with_zero_return_spread": 0,
+  "num_groups": 16,
+  "corr_gae_vs_grpo_episode": 0.16340625092114716,
+  "corr_gae_vs_grpo_rtg": 0.39686780809855937,
+  "mean_within_episode_std": {
+    "gae": 0.9636929035186768,
+    "grpo_episode": 6.722257239744067e-08,
+    "grpo_rtg": 0.4106108844280243
+  }
+}
