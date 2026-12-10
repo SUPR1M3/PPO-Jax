@@ -1,4 +1,4 @@
-"""Experiment suites for the PPO-vs-GRPO advantage study (see GRPO_TASK.md, README.md).
+"""Experiment suites for the PPO-vs-GRPO advantage study (see README.md).
 
 One command per experiment (each is deterministic: seed 0, 5 vmapped seeds):
 
@@ -33,7 +33,7 @@ SEED, NUM_SEEDS = 0, 5
 BUDGET = {"CartPole-v1": 500_000, "Pendulum-v1": 1_000_000}  # real env steps per run
 ENVS = tuple(BUDGET)
 
-# Groups (GRPO_TASK.md "Rollout and group design"): G = 8 episodes per group share one start
+# Groups: G = 8 episodes per group share one start
 # state. num_groups = 1 for both envs -- the smallest batch available, and the closest to
 # the baseline's real steps per update:
 #   CartPole: baseline 4 x 128 = 512.  1 group = 8 episodes = 8 x [~9 .. 500] = ~70 .. 4000

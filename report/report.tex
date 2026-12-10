@@ -1,54 +1,116 @@
 \documentclass[10pt]{article}
 % Build: report/build.sh (LaTeX engine if installed; otherwise pandoc -> HTML -> headless Chrome PDF).
-\usepackage[margin=1in]{geometry}
+\usepackage[margin=0.65in]{geometry}
 \usepackage{amsmath,amssymb,booktabs,graphicx,hyperref}
+\usepackage{enumitem,caption,titlesec}
+% Compact layout to keep the report near 4 pages.
+\setlist{nosep,leftmargin=*}
+\captionsetup{font=small,skip=3pt}
+\titlespacing*{\section}{0pt}{8pt}{3pt}
+\setlength{\textfloatsep}{8pt}
+\setlength{\floatsep}{6pt}
+\setlength{\intextsep}{6pt}
+\AtBeginDocument{\setlength{\abovedisplayskip}{4pt}\setlength{\belowdisplayskip}{4pt}%
+  \setlength{\abovedisplayshortskip}{2pt}\setlength{\belowdisplayshortskip}{2pt}}
+\usepackage{titling}\setlength{\droptitle}{-1.2cm}
 
 \title{Is the Critic What Makes PPO Work on Control?\\ Testing GRPO-Style Group-Relative Advantages in Pure-JAX PPO}
-\author{Course project: PPO-JAX modification study}
+\author{Suraj Singh, Shashwata Roy}
 \date{}
 
 \begin{document}
 \maketitle
 
 \begin{abstract}
-PPO and GRPO optimize the same clipped surrogate and differ only in how they estimate advantages: PPO uses a learned critic and GAE, while GRPO normalizes returns within a group of samples from the same start and needs no critic. We test the claim that PPO's edge on sequential control comes from the step-level credit assignment of critic + GAE. We add two critic-free estimators, GRPO-episode and GRPO-rtg, to a pure-JAX PPO and evaluate them on CartPole-v1 and Pendulum-v1 with 5 seeds each. A control arm runs PPO + GAE on exactly the same episodic group rollouts, which separates the effect of the advantage estimator from the effect of the data pipeline. The claim holds on Pendulum: with the same data, critic + GAE reaches $-198$, GRPO-rtg $-300$ and GRPO-episode $-538$. It fails on CartPole: both GRPO variants ($\approx 493$) beat the GAE control ($416$) and also the original PPO baseline ($480$).
+PPO and GRPO use the same clipped objective. They differ only in how they estimate the advantage of each action. PPO trains a critic and uses GAE. GRPO has no critic: it compares the returns of a group of rollouts that start from the same state. Our video claimed that PPO does better on control tasks because the critic and GAE give credit to individual steps. To test this claim, we added two critic-free estimators, GRPO-episode and GRPO-rtg, to our pure-JAX PPO. We ran them on CartPole-v1 and Pendulum-v1 with 5 seeds each. A control arm runs PPO with GAE on exactly the same rollouts as the GRPO arms, so we can separate the effect of the estimator from the effect of the data pipeline. The claim holds on Pendulum: on the same data, critic + GAE reaches $-198$, GRPO-rtg $-300$ and GRPO-episode $-538$. The claim fails on CartPole: both GRPO variants reach about 493, which is better than the GAE control (416) and the original PPO baseline (480).
 \end{abstract}
 
 \section{Background}
-\textbf{PPO}~[1] maximizes the clipped surrogate
-$L^{\text{CLIP}}(\theta)=\mathbb{E}_t\big[\min\big(r_t(\theta)\hat A_t,\ \mathrm{clip}(r_t(\theta),1-\epsilon,1+\epsilon)\hat A_t\big)\big]$
-with $r_t(\theta)=\pi_\theta(a_t|s_t)/\pi_{\theta_\text{old}}(a_t|s_t)$, plus a value loss and an entropy bonus.
-\textbf{GAE}~[2] estimates the advantages from a learned critic $V$:
-$\hat A_t=\sum_{l\ge 0}(\gamma\lambda)^l\delta_{t+l}$, where $\delta_t=r_t+\gamma V(s_{t+1})-V(s_t)$.
-Each step gets its own credit, and $\lambda$ trades bias (small $\lambda$, more reliance on $V$) against variance (large $\lambda$).
-\textbf{GRPO}~[3] drops the critic. It samples a group of $G$ outputs for one prompt and gives every token of output $i$ the advantage $\hat A_i=(R_i-\mathrm{mean}(R))/\mathrm{std}(R)$. GRPO also adds a KL penalty towards a reference model.
-\textbf{Claim tested.} The two methods share the clipped objective, so any performance gap comes from the advantage estimator. On sequential control, PPO's advantage should come from the step-level credit assignment of critic + GAE, while GRPO trades that credit assignment for efficiency (no critic).
+\textbf{PPO}~[1] maximizes the clipped surrogate objective:
+\[
+L^{\text{CLIP}}(\theta)=\mathbb{E}_t\Big[\min\big(r_t(\theta)\hat A_t,\ \mathrm{clip}(r_t(\theta),1-\epsilon,1+\epsilon)\,\hat A_t\big)\Big]
+\]
+Here $r_t(\theta)$ is the probability ratio between the new and the old policy:
+\[
+r_t(\theta)=\frac{\pi_\theta(a_t\mid s_t)}{\pi_{\theta_\text{old}}(a_t\mid s_t)}
+\]
+The full loss also has a value loss and an entropy bonus.
+
+\textbf{GAE}~[2] uses a learned critic $V$ to estimate the advantage. First it computes the TD error at each step:
+\[
+\delta_t=r_t+\gamma V(s_{t+1})-V(s_t)
+\]
+Then it adds the TD errors from step $t$ onward, with a decay of $\gamma\lambda$:
+\[
+\hat A_t=\sum_{l\ge 0}(\gamma\lambda)^l\,\delta_{t+l}
+\]
+So each step gets its own credit. A small $\lambda$ relies more on the critic (more bias). A large $\lambda$ relies more on the actual rewards (more variance).
+
+\textbf{GRPO}~[3] has no critic. For one prompt, it samples a group of $G$ outputs and scores each one. Every token of output $i$ gets the same advantage:
+\[
+\hat A_i=\frac{R_i-\mathrm{mean}(R)}{\mathrm{std}(R)}
+\]
+GRPO also adds a KL penalty that keeps the model close to a reference model.
+
+\textbf{The claim we test.} PPO and GRPO share the clipped objective, so any difference in performance must come from the advantage estimator. On control tasks, we expect PPO to win because the critic and GAE give credit to each step. GRPO gives up this step-level credit to save the cost of a critic.
 
 \section{Modification}
 \label{sec:mod}
-We add \texttt{advantage\_mode} $\in\{$\texttt{gae}, \texttt{grpo\_episode}, \texttt{grpo\_rtg}$\}$ to \texttt{ppo\_jax.py} (section 6b) and change nothing else: the same clipped surrogate, $K$ epochs $\times$ minibatches, Adam, gradient-norm clipping, normalization wrappers and LR annealing.
-\begin{itemize}
-\item \textbf{GRPO-episode} (pure GRPO). Each episode gets its undiscounted return $R_i$. Every step of episode $i$ gets $A=(R_i-\mathrm{mean}_g R)/(\mathrm{std}_g R+10^{-8})$, computed over the episode's group $g$.
-\item \textbf{GRPO-rtg} (critic-free, with time information). The reward-to-go $G_{i,t}=\sum_{k\ge t}\gamma^{k-t}r_{i,k}$ (a reverse \texttt{lax.scan}) is normalized against the members of the same group that are still alive at timestep $t$. The group mean at $t$ acts as a time-dependent baseline. A member that is alone at $t$ gets $A=0$.
-\end{itemize}
-\textbf{Rollouts and groups.} GRPO needs complete episodes from a shared start, so we add an episodic rollout mode. At each update every env is reset, and each env runs exactly one episode of up to the time limit: 500 steps for CartPole, 200 for Pendulum, read from the gymnax parameters. There is no auto-reset. A \texttt{valid} mask is 1 up to and including the terminal step. After that the env is frozen, which keeps padded values finite. Envs in a group of $G=8$ reset from the same key, so they share the initial state and differ only in sampled actions, like $G$ completions of one prompt. Masked steps are excluded everywhere: masked means in the surrogate, entropy, KL diagnostics and minibatch advantage statistics; masked updates of the obs/reward normalization statistics; and \texttt{env\_steps}, which counts only real steps. Minibatching shuffles all $T\times N$ slots into equal minibatches and uses a masked loss. This keeps shapes static under \texttt{jit}, and each real sample is still used once per epoch. Because the real steps per update vary, the outer loop is a \texttt{lax.while\_loop} that runs until the real-step budget is spent, and LR annealing is linear in real steps. The GRPO arms have no critic: the network has no value head, the value loss is not in the loss, and $v_\text{loss}$ and explained variance are logged as NaN.
+We added a setting \texttt{advantage\_mode} with three values: \texttt{gae}, \texttt{grpo\_episode} and \texttt{grpo\_rtg} (section 6b of \texttt{ppo\_jax.py}). Nothing else changes: the clipped objective, the $K$ epochs of minibatch updates, Adam, gradient-norm clipping, the normalization wrappers and the learning-rate annealing all stay the same.
 
-\textbf{Per-minibatch advantage normalization} is kept, as in the baseline. It re-centres at the \emph{step-weighted} mean, so long episodes pull the centre towards them and some group-normalized advantages could change sign. We log the fraction of sign flips. For the GRPO arms it is small: about 8\% early in CartPole GRPO-episode, $<0.2\%$ after convergence, and about 3--4\% on Pendulum. For comparison, the same normalization flips 8--20\% (CartPole) and 30--37\% (Pendulum) of the GAE control's advantages. We conclude that it does not undo the group normalization in a harmful way.
+\textbf{GRPO-episode} is pure GRPO. Each episode $i$ gets its total (undiscounted) return $R_i$. Every step of that episode gets the same advantage, normalized within its group $g$:
+\[
+A=\frac{R_i-\mathrm{mean}_g(R)}{\mathrm{std}_g(R)+10^{-8}}
+\]
 
-\textbf{Dropped: KL to a reference policy.} In GRPO the KL term anchors a \emph{pretrained} model to its reference. We train from scratch, so the only available reference is the random initial policy, and anchoring to it would only slow learning. The option is implemented (\texttt{grpo\_kl\_coef}, the k3 estimator of GRPO eq.~4) but is 0 in every run reported here.
+\textbf{GRPO-rtg} is also critic-free, but it keeps some timing information. At each step $t$ we compute the reward-to-go (with a reverse \texttt{lax.scan}):
+\[
+G_{i,t}=\sum_{k\ge t}\gamma^{\,k-t}\,r_{i,k}
+\]
+We then normalize $G_{i,t}$ against the other group members that are still running at step $t$. So the group mean at step $t$ acts as a baseline that changes over time. If only one member is still running at step $t$, its advantage is 0.
+
+\textbf{Rollouts and groups.} GRPO needs complete episodes that start from the same state, so we added an episodic rollout mode. At each update, every env is reset and runs exactly one episode, up to the time limit (500 steps for CartPole, 200 for Pendulum, taken from the gymnax parameters). There is no auto-reset. A \texttt{valid} mask is 1 up to and including the last step of the episode. After that step the env stays frozen, so the padded values stay finite.
+
+The envs form groups of $G=8$. All envs in a group reset from the same random key, so they start from the same state and differ only in the actions they sample. This is like $G$ answers to one prompt.
+
+The padded steps after an episode ends are ignored everywhere. They do not count in the loss, the entropy, the KL diagnostics, the minibatch advantage statistics, the normalization statistics, or the step count (\texttt{env\_steps} counts real steps only).
+
+For minibatches, we shuffle all $T\times N$ slots into equal minibatches and use a masked loss. This keeps the array shapes fixed, which \texttt{jit} needs, and each real sample is still used once per epoch. Because the number of real steps per update changes, the outer loop is a \texttt{lax.while\_loop} that runs until the step budget is used up, and the learning rate decays linearly with real steps.
+
+The GRPO arms have no critic. The network has no value head, there is no value loss, and the value loss and explained variance are logged as NaN.
+
+\textbf{Per-minibatch advantage normalization} is kept, as in the baseline. It re-centres advantages on the mean over all steps in the minibatch, so long episodes have more weight, and some group-normalized advantages could change sign. We measured how often this happens. For the GRPO arms it is rare: about 8\% early in CartPole GRPO-episode, below 0.2\% after CartPole is solved, and about 3--4\% on Pendulum. For comparison, the same normalization flips 8--20\% (CartPole) and 30--37\% (Pendulum) of the GAE control's advantages. So it does not undo the group normalization in a harmful way.
+
+\textbf{What we left out: the KL penalty to a reference model.} In GRPO, this penalty keeps a \emph{pretrained} model close to where it started. We train from scratch, so the only possible reference is the random initial policy, and staying close to it would only slow learning. The option exists in the code (\texttt{grpo\_kl\_coef}, using the k3 estimator from GRPO eq.~4), but it is 0 in every run in this report.
 
 \section{Experimental setup}
-\textbf{Envs:} Gymnax CartPole-v1 (discrete; reward 1 per step, termination or a 500-step cap) and Pendulum-v1 (continuous; dense negative reward; always truncated at 200 steps). \textbf{Arms:} (1) the PPO baseline, i.e.\ the unchanged tuned preset with a fixed 128-step window and auto-reset; (2) the \emph{control}: PPO + GAE on episodic group rollouts, which is the same data pipeline as the GRPO arms but with a critic; (3) GRPO-episode; (4) GRPO-rtg. \textbf{Budget:} 500k real env steps (CartPole) and 1M (Pendulum) for every arm. \textbf{Seeds:} 5, run in parallel with \texttt{vmap} from \texttt{PRNGKey(0)}. \textbf{Groups:} 1 group of 8 envs per update for both envs; this is the smallest choice and the closest to the baseline batch. On Pendulum this gives 1600 real steps per update vs.\ the baseline's 2048. On CartPole it gives 70--4000 real steps per update, depending on episode length, vs.\ 512. All other hyperparameters come from the existing presets (Table~\ref{tab:hp}). \textbf{Metric:} the final return is the mean episodic return over the last 10 updates of each seed; tables report the mean $\pm$ std over seeds. \textbf{Hardware:} Apple M2 CPU (8 cores), JAX 0.11.2, CPU only. \textbf{Wall-clock:} Table~\ref{tab:main} lists the training time per arm (5 seeds together, compile time excluded, 2.5--4.6\,s extra). \texttt{python experiments.py all} runs every experiment in this report in 25 minutes.
+\textbf{Environments.} Gymnax CartPole-v1: discrete actions, reward 1 per step, and the episode ends when the pole falls or at 500 steps. Gymnax Pendulum-v1: continuous actions, a negative reward at every step, and every episode is cut at 200 steps.
 
-\begin{table}[h]
+\textbf{Arms.}
+\begin{enumerate}
+\item \textbf{PPO baseline}: the original tuned preset, with a fixed 128-step window and auto-reset.
+\item \textbf{Control}: PPO with GAE on episodic group rollouts. This is the same data pipeline as the GRPO arms, but with a critic.
+\item \textbf{GRPO-episode}.
+\item \textbf{GRPO-rtg}.
+\end{enumerate}
+
+\textbf{Budget and seeds.} Every arm gets 500k real env steps on CartPole and 1M on Pendulum. We use 5 seeds, run in parallel with \texttt{vmap} from \texttt{PRNGKey(0)}.
+
+\textbf{Groups.} Each update uses 1 group of 8 envs on both tasks. This is the smallest choice and the closest to the baseline's batch size. On Pendulum it gives 1600 real steps per update, against 2048 for the baseline. On CartPole it gives 70--4000 real steps per update, depending on episode length, against 512 for the baseline. All other hyperparameters come from the existing presets (Table~\ref{tab:hp}).
+
+\textbf{Metric.} The final return of a seed is its mean episodic return over its last 10 updates. The tables show the mean $\pm$ std of this value over the 5 seeds.
+
+\textbf{Hardware and time.} Apple M2 CPU (8 cores), JAX 0.11.2, CPU only. Table~\ref{tab:main} gives the training time of each arm (all 5 seeds together, not counting 2.5--4.6\,s of compile time). The command \texttt{python experiments.py all} runs every experiment in this report in 25 minutes.
+
+\begin{table}[!htb]\small
 \centering
-\caption{Hyperparameters (the tuned presets of \texttt{ppo\_jax.py}; shared by all arms unless stated).}
+\caption{Hyperparameters (the tuned presets of \texttt{ppo\_jax.py}; the same for all arms unless stated).}
 \label{tab:hp}
 \begin{tabular}{lll}
 \toprule
  & CartPole-v1 & Pendulum-v1 \\
 \midrule
-lr (Adam, $\epsilon$=1e-5), linear anneal to 0 & 2.5e-4 & 2.5e-4 \\
+lr (Adam, $\epsilon$=1e-5), linear decay to 0 & 2.5e-4 & 2.5e-4 \\
 $\gamma$ / GAE $\lambda$ / clip $\epsilon$ & 0.99 / 0.95 / 0.2 & 0.95 / 0.95 / 0.2 \\
 epochs $K$ / minibatches & 4 / 4 & 10 / 32 \\
 entropy coef / value coef / max grad norm & 0.01 / 0.5 / 0.5 & 0.0 / 0.5 / 0.5 \\
@@ -62,9 +124,11 @@ updates per run (baseline / episodic) & 976 / 151--225 & 488 / 625 \\
 \end{table}
 
 \section{Results}
-\begin{table}[h]
+Table~\ref{tab:main} gives the final return of each arm, and Fig.~\ref{fig:returns} shows the learning curves. On Pendulum, PPO with a critic is best on the same data: the control reaches $-198.0$, against $-300.3$ for GRPO-rtg and $-538.3$ for GRPO-episode. On CartPole the order is reversed: GRPO-episode (493.0) and GRPO-rtg (492.6) finish above both the baseline (480.0) and the control (416.3). Fig.~\ref{fig:adv} shows how each estimator gives credit to the steps of one group of episodes. Fig.~\ref{fig:diag} shows the logged training diagnostics, and Fig.~\ref{fig:abl} shows the $\lambda$ sweep and the normalization ablation.
+
+\begin{table}[!htb]\small
 \centering
-\caption{Final return (mean $\pm$ std over 5 seeds of the per-seed mean over the last 10 updates) and median real steps to first reach the threshold (475 / $-250$, per-seed curves). Train time: seconds for all 5 seeds.}
+\caption{Final return (mean $\pm$ std over 5 seeds of each seed's mean over its last 10 updates), and the median real steps until a seed first reaches the threshold (475 for CartPole, $-250$ for Pendulum). Time: seconds for all 5 seeds.}
 \label{tab:main}
 \begin{tabular}{lcccccc}
 \toprule
@@ -79,48 +143,73 @@ GRPO-rtg & $\mathbf{492.6 \pm 3.7}$ & 57k & 17\,s & $-300.3 \pm 59.2$ & 160k & 7
 \end{tabular}
 \end{table}
 
-\begin{figure}[h]
+\begin{figure}[!htb]
 \centering
-\includegraphics[width=\linewidth]{../results/figures/report_returns.png}
-\caption{Episodic return vs.\ real env steps (mean $\pm$ std over 5 seeds). The x-axis counts real steps only, so the episodic arms are comparable with the baseline.}
+\includegraphics[width=0.82\linewidth]{../results/figures/report_returns.png}
+\caption{Episodic return vs.\ real env steps (mean $\pm$ std over 5 seeds). The x-axis counts only real steps, so the episodic arms can be compared with the baseline.}
 \label{fig:returns}
 \end{figure}
 
-\begin{figure}[h]
+\begin{figure}[!htb]
 \centering
-\includegraphics[width=\linewidth]{../results/figures/advantage_diagnostic.png}
-\caption{Advantages the three estimators assign to the \emph{same} steps: one group of 8 episodes from one batch collected with the final control policy (seed 0). The group with the largest return spread out of 16 is shown. GRPO-episode is flat within each episode.}
+\includegraphics[width=0.62\linewidth]{../results/figures/advantage_diagnostic.png}
+\caption{The advantages that the three estimators give to the \emph{same} steps. The data is one group of 8 episodes from one batch, collected with the final control policy (seed 0). We show the group with the largest spread of returns out of 16. GRPO-episode is flat within each episode.}
 \label{fig:adv}
 \end{figure}
 
-\begin{figure}[h]
+\begin{figure}[!htb]
 \centering
-\includegraphics[width=\linewidth]{../results/figures/report_diagnostics.png}
-\caption{Logged diagnostics. On Pendulum, GRPO-rtg's KL and clip fraction rise steeply while its entropy collapses. On CartPole, most GRPO advantages are exactly zero once groups solve the task.}
+\includegraphics[width=0.95\linewidth]{../results/figures/report_diagnostics.png}
+\caption{Logged diagnostics. On Pendulum, the KL and clip fraction of GRPO-rtg rise steeply while its entropy collapses. On CartPole, most GRPO advantages are exactly zero once the groups solve the task.}
 \label{fig:diag}
 \end{figure}
 
-\begin{figure}[h]
+\begin{figure}[!htb]
 \centering
-\includegraphics[width=\linewidth]{../results/figures/report_ablations.png}
-\caption{Baseline PPO add-ons: final return vs.\ GAE $\lambda$ (mean $\pm$ std, 5 seeds), and Pendulum with obs + reward normalization on vs.\ off.}
+\includegraphics[width=0.68\linewidth]{../results/figures/report_ablations.png}
+\caption{Extra experiments on baseline PPO: final return vs.\ GAE $\lambda$ (mean $\pm$ std, 5 seeds), and Pendulum with obs + reward normalization on vs.\ off.}
 \label{fig:abl}
 \end{figure}
 
 \section{Discussion}
-\textbf{Data pipeline vs.\ advantage estimator (control arm).} The episodic pipeline is itself costly. With the same critic + GAE, moving from the fixed window to one-group episodic rollouts lowers the final return from 480 to 416 on CartPole and from $-160$ to $-198$ on Pendulum, and on CartPole it delays reaching 475 from 49k to 239k steps. Three things change together. First, each update sees a single start state. Second, CartPole updates are fewer and larger: 213--225 updates vs.\ 976, so about 4.4$\times$ fewer gradient steps for the same data. Third, the critic fits worse. Explained variance is 0.05--0.13 for the control on CartPole, and on Pendulum it falls to $-1.6$ to $-2.2$, against 0.56--0.89 for the baseline: a critic trained on 1600 steps from one start state for 10 epochs generalizes poorly to the next update's start. A direct GRPO-vs-baseline comparison would therefore mix the cost of the pipeline with the effect of the estimator. The control arm isolates the estimator.
+\textbf{The data pipeline vs.\ the advantage estimator (control arm).} The episodic pipeline has a cost of its own. With the same critic and GAE, moving from the fixed window to episodic group rollouts lowers the final return from 480 to 416 on CartPole and from $-160$ to $-198$ on Pendulum. On CartPole it also delays reaching 475 from 49k to 239k steps. Three things change at once:
+\begin{enumerate}
+\item Each update sees only one start state.
+\item CartPole updates are fewer and larger: 213--225 updates against 976, so about 4.4$\times$ fewer gradient steps for the same data.
+\item The critic fits worse. Its explained variance is 0.05--0.13 for the control on CartPole. On Pendulum it falls to $-1.6$ to $-2.2$, against 0.56--0.89 for the baseline. A critic trained for 10 epochs on 1600 steps from one start state does not carry over well to the next update's start state.
+\end{enumerate}
+So if we compared GRPO only with the baseline, we would mix the cost of the pipeline with the effect of the estimator. The control arm separates the two.
 
-\textbf{Pendulum: the claim holds.} On identical data, critic + GAE ($-198$) beats GRPO-rtg ($-300$), which beats GRPO-episode ($-538$). Pendulum's reward is dense, and a swing-up depends on what happens at specific timesteps. GRPO-episode gives all 200 steps the same credit (Fig.~\ref{fig:adv}: flat lines; within-episode advantage std $\approx 10^{-7}$ vs.\ 0.88 for batch-normalized GAE), so a good swing and a bad one in the same episode are pushed in the same direction. Its learning is slow: 3/5 seeds reach $-250$, after a median 621k steps. GRPO-rtg recovers part of the gap ($-300$; 5/5 seeds reach $-250$ by 160k) because the per-timestep comparison removes the credit for rewards earned \emph{before} $t$. A Monte Carlo return compared across 8 rollouts is still a far noisier baseline than a learned $V(s_t)$, however. Late in training it also fails in a second way. The 8 group members share the start state, and once the policy is nearly deterministic their returns differ by only 1--2 (in the diagnostic batch, all 16 groups have return std $\le 1.4$). Dividing by that small std turns noise into unit-scale advantages, which drive large policy steps: KL rises to $\approx 0.08$ and the clip fraction to 0.3 (the other arms stay below 0.01 KL, and their clip fraction stays below 0.08 after a brief early peak of $\approx 0.12$), and entropy collapses to $-3.2$ (Fig.~\ref{fig:diag}). In the diagnostic batch the correlation between GAE and both GRPO estimators is $\approx 0$ ($-0.01$ and $0.01$). This std-normalization pathology is known from LLM GRPO~[6].
+\textbf{Pendulum: the claim holds.} On the same data, critic + GAE ($-198$) beats GRPO-rtg ($-300$), and GRPO-rtg beats GRPO-episode ($-538$). Pendulum's reward is dense, and a good swing-up depends on what the policy does at specific steps. GRPO-episode gives all 200 steps the same credit. Fig.~\ref{fig:adv} shows this as flat lines: the spread of advantages inside an episode is about $10^{-7}$, against 0.88 for batch-normalized GAE. So a good swing and a bad swing in the same episode are pushed in the same direction. Learning is slow: only 3 of 5 seeds reach $-250$, after a median of 621k steps.
 
-\textbf{CartPole: the claim fails.} Both GRPO variants reach 475 almost as fast as the baseline (median 57k--71k vs.\ 49k steps) and finish higher and far more consistently: $493\pm5$ vs.\ $480\pm32$, while the control reaches only $416$. In CartPole the outcome \emph{is} the objective: the return equals the episode length, and the group spread is large (std 61--118 in the diagnostic batch). Ranking 8 rollouts from the same start is a strong, low-noise signal. A critic, by contrast, must learn $V$ up to a 500-step cap with $\gamma=0.99$, and it fits poorly (explained variance 0.05--0.13 for the control and 0.13 or less for the baseline). GAE's step-level credit is in fact visible in Fig.~\ref{fig:adv}: it puts the blame on the last $\sim$50 steps before the pole falls, and GRPO-rtg does the same in a coarser, stepwise form (correlation with GAE 0.40, vs.\ 0.16 for GRPO-episode). On this task, though, that precision does not pay off. GRPO also has a stopping rule built in: when all 8 members reach 500, every advantage is exactly zero. This applies to about 80\% of steps late in training (Fig.~\ref{fig:diag}); there the policy stops moving (KL $\sim 4\times10^{-6}$, clip fraction 0), and no GRPO seed falls below 400 in the second half of training. The GAE arms keep receiving normalized, critic-error-driven advantages at the cap and drift: 18--28\% of the baseline's late updates and 38--90\% of the control's are below 400.
+GRPO-rtg closes part of the gap ($-300$; all 5 seeds reach $-250$ by 160k steps). Comparing reward-to-go at each step removes the credit for rewards that came \emph{before} step $t$. But a Monte Carlo return compared across 8 rollouts is still a much noisier baseline than a learned $V(s_t)$.
 
-\textbf{Revised claim.} Step-level credit assignment from a critic matters when rewards are dense and the differences between rollouts are small and spread over many steps (Pendulum). When the outcome is a clean, high-variance signal of the objective (CartPole), group-relative outcome advantages are enough, and even more stable. GRPO-rtg sits between the two and is never meaningfully worse than GRPO-episode. It is also cheaper: with no critic, the GRPO arms train 1.8--2.6$\times$ faster in wall-clock time than the control.
+Late in training, GRPO-rtg also fails in a second way. The 8 group members start from the same state, and once the policy is almost deterministic, their returns differ by only 1--2 (in the diagnostic batch, every one of the 16 groups has a return std of 1.4 or less). Dividing by such a small std turns noise into full-size advantages, and these cause large policy steps. The KL rises to about 0.08 and the clip fraction to 0.3, while the entropy collapses to $-3.2$ (Fig.~\ref{fig:diag}). The other arms stay below 0.01 KL, and their clip fraction stays below 0.08 after a short early peak of about 0.12. In the diagnostic batch, the correlation between GAE and each GRPO estimator is about 0 ($-0.01$ and $0.01$). This problem with std normalization is also known from GRPO on LLMs~[6].
 
-\textbf{Why $\lambda=0.95$?} On CartPole, 0.95 gives the best and most consistent final return ($480\pm32$) among $\{0.8, 0.9, 0.95, 0.99\}$ (390, 400, 480, 452). Lower $\lambda$ leans on the poorly fit critic: 2/5 seeds at $\lambda=0.8$ finish near 200--245. $\lambda=0.99$ has higher variance and is less stable late in training. On Pendulum the final return is insensitive to $\lambda$ ($-160$ to $-158$, all within one std), and smaller $\lambda$ reaches $-250$ slightly sooner (52k vs.\ 62k median). So 0.95 is a robust default: best on CartPole, and no cost in final return on Pendulum.
+\textbf{CartPole: the claim fails.} Both GRPO variants reach 475 almost as fast as the baseline (a median of 57k--71k steps, against 49k). They also finish higher and much more consistently: $493\pm5$ against $480\pm32$, while the control reaches only 416.
 
-\textbf{How much did normalization help Pendulum?} In final return, not significantly: $-159.5\pm6.6$ (on) vs.\ $-163.0\pm5.6$ (off), with the gap inside one std. Normalization doubles the learning speed, though: the median steps to reach $-250$ fall from 125k to 62k. The large improvement of the tuned preset over the CartPole defaults (the repo's notes record about $-1070$ with those defaults, vs.\ $-160$) therefore comes mainly from the other preset changes ($\gamma=0.95$, no entropy bonus, more epochs, smaller minibatches), not from normalization.
+In CartPole the outcome \emph{is} the goal: the return equals the episode length. The returns in a group also differ a lot (std 61--118 in the diagnostic batch). So ranking 8 rollouts from the same start gives a strong, clean signal. A critic, on the other hand, must learn values up to a 500-step cap with $\gamma=0.99$, and it fits poorly (explained variance 0.05--0.13 for the control, and 0.13 or less for the baseline).
 
-\textbf{Limitations.} The envs are two small classic-control tasks, and the evidence is 5 seeds with one hyperparameter set taken from presets tuned for the baseline, which may favour the GAE arms. There is one group per update with $G=8$; larger $G$ or more groups might narrow the Pendulum gap. The KL-to-reference term was dropped. The per-update return of the episodic arms covers one start state and is noisier than the baseline's, and its ``last 10 updates'' cover more steps on CartPole. Pendulum's Monte Carlo returns ignore the reward beyond the 200-step limit (no bootstrap without a critic). All runs are CPU only.
+GAE's step-level credit is visible in Fig.~\ref{fig:adv}: it puts the blame on about the last 50 steps before the pole falls. GRPO-rtg does the same in a rougher, step-like form (its correlation with GAE is 0.40, against 0.16 for GRPO-episode). On this task, though, the extra precision does not help.
+
+GRPO also has a built-in stopping rule. When all 8 members of a group reach 500, every advantage is exactly zero. Late in training this is true for about 80\% of steps (Fig.~\ref{fig:diag}). The policy then stops changing (KL about $4\times10^{-6}$, clip fraction 0), and no GRPO seed falls below 400 in the second half of training. The GAE arms keep getting normalized advantages that come from critic errors, even at the cap, and they drift: 18--28\% of the baseline's late updates and 38--90\% of the control's late updates are below 400.
+
+\textbf{Revised claim.} The critic's step-level credit matters when rewards are dense and the differences between rollouts are small and spread over many steps, as in Pendulum. When the outcome is a clean signal of the goal with a large spread, as in CartPole, group-relative advantages are enough and are even more stable. GRPO-rtg sits between the two and is never clearly worse than GRPO-episode. The GRPO arms are also cheaper: with no critic, they train 1.8--2.6$\times$ faster in wall-clock time than the control.
+
+\textbf{Why $\lambda=0.95$?} On CartPole, 0.95 gives the best and most consistent final return ($480\pm32$) of the values we tried. The final returns for $\lambda = 0.8$, 0.9, 0.95 and 0.99 are 390, 400, 480 and 452. A lower $\lambda$ relies more on the poorly fit critic: at $\lambda=0.8$, 2 of 5 seeds finish near 200--245. $\lambda=0.99$ has a higher variance and is less stable late in training. On Pendulum, $\lambda$ has almost no effect on the final return ($-160$ to $-158$, all within one std), and a smaller $\lambda$ reaches $-250$ slightly sooner (a median of 52k against 62k steps). So 0.95 is a good default: it is the best on CartPole, and it costs nothing in final return on Pendulum.
+
+\textbf{How much did normalization help Pendulum?} It did not change the final return by a significant amount: $-159.5\pm6.6$ with normalization against $-163.0\pm5.6$ without it, and the gap is inside one std. But normalization makes learning about twice as fast: the median steps to reach $-250$ fall from 125k to 62k. With the CartPole default settings, Pendulum reached only about $-1070$ (from the repo's notes), against $-160$ with the tuned preset. So this large gain comes mainly from the other preset changes ($\gamma=0.95$, no entropy bonus, more epochs, smaller minibatches), not from normalization.
+
+\textbf{Limitations.}
+\begin{itemize}
+\item We used only two small classic-control tasks and 5 seeds.
+\item All arms use one set of hyperparameters, taken from presets tuned for the baseline. This may favour the GAE arms.
+\item Each update has one group with $G=8$. A larger $G$ or more groups might narrow the gap on Pendulum.
+\item We dropped the KL penalty to a reference model.
+\item The per-update return of the episodic arms comes from one start state, so it is noisier than the baseline's. On CartPole, their ``last 10 updates'' also cover more steps.
+\item Without a critic, Pendulum's Monte Carlo returns cannot include reward after the 200-step limit (there is no bootstrap).
+\item All runs are CPU only.
+\end{itemize}
 
 \section*{References}
 [1] Schulman, Wolski, Dhariwal, Radford, Klimov. Proximal Policy Optimization Algorithms. arXiv:1707.06347, 2017.

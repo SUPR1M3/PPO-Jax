@@ -9,7 +9,7 @@ Four arms per env, all with the same real-env-step budget:
 3. **GRPO-episode**: one group-normalized return per episode; every step gets the same credit.
 4. **GRPO-rtg**: the reward-to-go, normalized per timestep over the group members still alive.
 
-Write-up: [`report/report.pdf`](report/report.pdf) (4 pages; source [`report/report.tex`](report/report.tex)). Task spec and plan: [`GRPO_TASK.md`](GRPO_TASK.md).
+Write-up: [`report/report.pdf`](report/report.pdf) (source [`report/report.tex`](report/report.tex)).
 
 ## Results (5 seeds, final return = mean over the last 10 updates of each seed, mean ± std)
 
@@ -68,7 +68,7 @@ python ppo_jax.py --env Pendulum-v1 --rollout-mode episodic --num-envs 8 \
     --advantage-mode grpo_rtg --no-use-critic --out results/my_run      # GRPO-rtg
 ```
 
-Build the report: `report/build.sh`. It uses LaTeX if one is installed; otherwise pandoc converts the LaTeX to HTML and headless Google Chrome prints it to PDF.
+Build the report: `report/build.sh`. It uses LaTeX (latexmk or pdflatex) if one is installed. Without LaTeX it falls back to pandoc + headless Google Chrome, which gives a rougher layout.
 
 ## Outputs
 
@@ -80,7 +80,7 @@ Build the report: `report/build.sh`. It uses LaTeX if one is installed; otherwis
 | `results/figures/` | all PNGs (`report_*.png` are the compact versions used in the report) |
 | `results/tables.{md,json}` | every result table |
 | `results/logs/all.log` | the log of the run that produced these results |
-| `results/*_{metrics.npz,summary.json,*.png}` | the original 3-seed baseline results (kept unchanged) |
+| `results/baseline_3seeds/` | the original 3-seed baseline results (kept unchanged) |
 
 ## Tests
 
@@ -93,7 +93,7 @@ The GRPO tests cover: group statistics of `grpo_episode` (mean 0, std 1, constan
 
 ## Reproducibility
 
-- Seeds: `PRNGKey(0)` split into 5 vmapped seeds for every experiment (`experiments.SEED`, `NUM_SEEDS`). The baseline's seeds 0–2 are the same 3 seeds as the original `results/` run, with identical per-seed returns.
+- Seeds: `PRNGKey(0)` split into 5 vmapped seeds for every experiment (`experiments.SEED`, `NUM_SEEDS`). The baseline's seeds 0–2 are the same 3 seeds as the original run in `results/baseline_3seeds/`, with identical per-seed returns.
 - Runs are deterministic on the same machine and software: running `main` twice gave byte-identical `metrics.npz` files.
 - Budgets count **real** env steps (padded steps after an episode ends are excluded): 500k for CartPole and 1M for Pendulum in every arm.
 - Groups: G = 8 episodes per group with a shared start state, 1 group per update (the closest to the baseline's real steps per update; see `experiments.py`).

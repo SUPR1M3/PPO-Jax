@@ -11,7 +11,7 @@ Spec Sec. 8 checklist -> test:
   vmapped seeds produce different results                   test_vmapped_seeds_differ
   CartPole reaches ~500 within 5e5 steps                    test_cartpole_learns (slow)
 
-GRPO extension (GRPO_TASK.md "Tests"):
+GRPO extension:
   baseline gae + fixed rollout bit-identical to pre-GRPO code test_gae_default_rollout_is_bit_identical_to_pre_grpo_code
   grpo_episode: group mean 0 / std 1, constant per episode  test_grpo_episode_advantages_group_normalized_and_constant_within_episode
   grpo_rtg: hand-computed 2 groups x 3, one ends early      test_grpo_rtg_hand_computed
