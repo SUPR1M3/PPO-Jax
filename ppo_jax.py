@@ -1351,7 +1351,8 @@ def diagnostics_table(metrics: dict, num_rows: int = 10) -> str:
         with warnings.catch_warnings():  # all-NaN columns (e.g. EV with constant targets)
             warnings.simplefilter("ignore", RuntimeWarning)
             m = {k: np.nanmean(v, axis=0) for k, v in m.items()}
-    num_updates = m["env_steps"].shape[0]
+    # Episodic runs: NaN rows after the last update are not shown.
+    num_updates = int((~np.isnan(m["env_steps"])).sum())
     rows = np.unique(np.linspace(0, num_updates - 1, min(num_rows, num_updates)).astype(int))
     header = f"{'steps':>10} " + " ".join(f"{label:>9}" for _, label, _ in DIAGNOSTIC_COLUMNS)
     lines = [header]
@@ -1375,7 +1376,10 @@ def run_experiment(config: PPOConfig):
     _, metrics = jax.block_until_ready(compiled(keys))
     t2 = time.perf_counter()
 
-    total_steps = config.num_seeds * config.num_updates * config.batch_size
+    if config.episodic:  # real steps actually taken (rows after the last update are NaN)
+        total_steps = int(np.nansum(np.nanmax(np.asarray(metrics["env_steps"]), axis=1)))
+    else:
+        total_steps = config.num_seeds * config.num_updates * config.batch_size
     timing = {
         "compile_seconds": t1 - t0,
         "train_seconds": t2 - t1,
@@ -1402,6 +1406,25 @@ def smooth(x, window: int) -> np.ndarray:
     total, count = csum - shift(csum), ccount - shift(ccount)
     with np.errstate(invalid="ignore", divide="ignore"):
         return np.where(count > 0, total / count, np.nan)
+
+
+def curve_on_grid(metrics: dict, key: str, budget: int, points: int = 200, window: int = 5):
+    """Resample a per-update metric onto a common grid of REAL env steps, per seed.
+
+    Needed to average seeds / compare arms whose updates sit at different env steps
+    (episodic runs: variable real steps per update). NaNs in the metric are forward-filled
+    first (updates with no finished episode); grid points before a seed's first update are
+    NaN. Then a trailing moving average over `window` grid points.
+    Returns (grid (points,), values (num_seeds, points))."""
+    grid = np.linspace(budget / points, budget, points)
+    steps = np.asarray(metrics["env_steps"], dtype=np.float64)
+    values = ffill_nan(metrics[key])
+    out = np.full((steps.shape[0], points), np.nan)
+    for i in range(steps.shape[0]):
+        ok = ~np.isnan(steps[i]) & ~np.isnan(values[i])
+        if ok.any():
+            out[i] = np.interp(grid, steps[i][ok], values[i][ok], left=np.nan)
+    return grid, smooth(out, window)
 
 
 def _steps_formatter(value, _pos):
@@ -1442,9 +1465,13 @@ def plot_results(metrics: dict, config: PPOConfig, out_dir: str) -> list[str]:
     matplotlib.use("Agg")
     import matplotlib.pyplot as plt
 
-    steps = metrics["env_steps"][0]
-    window = max(1, config.num_updates // 100)  # smooth each seed over 1% of training
-    returns = smooth(ffill_nan(metrics["episodic_return"]), window)
+    if config.episodic:  # variable steps per update: resample onto a common step grid
+        steps, returns = curve_on_grid(metrics, "episodic_return", config.total_timesteps)
+        window = 1
+    else:
+        steps = metrics["env_steps"][0]
+        window = max(1, config.num_updates // 100)  # smooth each seed over 1% of training
+        returns = smooth(ffill_nan(metrics["episodic_return"]), window)
     name = config.env_name
     subtitle = f"mean ± std over {config.num_seeds} seeds" + (
         f", {window}-update moving average" if window > 1 else ""
@@ -1466,7 +1493,10 @@ def plot_results(metrics: dict, config: PPOConfig, out_dir: str) -> list[str]:
     ]
     fig, axes = plt.subplots(2, 2, figsize=(10, 6.5), facecolor=SURFACE)
     for ax, (key, title) in zip(axes.flat, panels):
-        _mean_std_line(ax, steps, smooth(metrics[key], window))
+        if config.episodic:
+            _mean_std_line(ax, *curve_on_grid(metrics, key, config.total_timesteps))
+        else:
+            _mean_std_line(ax, steps, smooth(metrics[key], window))
         _style_axes(ax, title, key)
     axes.flat[0].set_ylim(bottom=0)  # KL and clip fraction are non-negative
     axes.flat[1].set_ylim(bottom=0)
@@ -1480,11 +1510,20 @@ def plot_results(metrics: dict, config: PPOConfig, out_dir: str) -> list[str]:
     return [returns_path, diag_path]
 
 
+def final_returns(metrics: dict, last: int = 10) -> np.ndarray:
+    """Per-seed mean episodic return over the last `last` updates that actually ran
+    (episodic runs have NaN-padded metric rows after their final update)."""
+    returns = ffill_nan(metrics["episodic_return"])
+    ran = ~np.isnan(np.asarray(metrics["env_steps"], dtype=np.float64))
+    n = ran.sum(axis=1)
+    return np.array([returns[i, max(0, k - last):k].mean() for i, k in enumerate(n)])
+
+
 def save_results(metrics: dict, timing: dict, config: PPOConfig, out_dir: str) -> dict:
     """Save raw metrics (.npz) and a JSON summary (config, timing, final returns)."""
     os.makedirs(out_dir, exist_ok=True)
     np.savez_compressed(os.path.join(out_dir, f"{config.env_name}_metrics.npz"), **metrics)
-    final = ffill_nan(metrics["episodic_return"])[:, -10:].mean(axis=1)  # last 10 updates
+    final = final_returns(metrics)  # last 10 updates of each seed
     summary = {
         "env_name": config.env_name,
         "final_return_per_seed": [round(float(x), 2) for x in final],
